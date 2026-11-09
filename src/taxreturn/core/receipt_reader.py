@@ -118,12 +118,17 @@ PROVIDERS: dict[str, Provider] = {p.id: p for p in (
         ("claude-opus-5-5", "Claude Opus 5.5（最上位）"),
         ("claude-haiku-5-5", "Claude Haiku 5.5（最も安い）"),
     ), env="ANTHROPIC_API_KEY", key_hint="sk-ant-…", key_page="https://console.anthropic.com"),
-    Provider("openai", "OpenAI（ChatGPT）", "gpt-6-astra", (
-        ("gpt-6-astra", "GPT-6 Astra"),
+    # OpenAI のモデル ID は https://developers.openai.com/api/docs/models の各モデルのページによる
+    Provider("openai", "OpenAI（ChatGPT）", "gpt-6.1-terra", (
+        ("gpt-6.1-terra", "Terra（GPT-6.1 Terra・バランス）"),
+        ("gpt-6.1-sol", "Sol（GPT-6.1 Sol・最上位）"),
+        ("gpt-6-luna", "Luna（GPT-6 Luna・速くて安い）"),
     ), env="OPENAI_API_KEY", base_url="https://api.openai.com/v1", key_hint="sk-…",
         key_page="https://platform.openai.com/api-keys"),
-    Provider("gemini", "Google（Gemini）", "gemini-3.8-flash", (
-        ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+    # -latest は Google が常に最新版へ切り替える別名（https://ai.google.dev/gemini-api/docs/models）
+    Provider("gemini", "Google（Gemini）", "gemini-flash-latest", (
+        ("gemini-flash-latest", "Gemini Flash（最新版）"),
+        ("gemini-flash-lite-latest", "Gemini Flash-Lite（最新版・安い）"),
     ), env="GEMINI_API_KEY", base_url="https://generativelanguage.googleapis.com/v1beta/openai",
         key_hint="AIza…", key_page="https://aistudio.google.com/apikey"),
     Provider("custom", "その他（OpenAI 互換 API）", "", (), key_hint="不要な場合は空欄"),

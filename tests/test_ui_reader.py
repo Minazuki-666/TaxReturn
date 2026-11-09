@@ -151,7 +151,7 @@ def test_settings_dialog_other_providers(qtbot, tmp_path, monkeypatch):
     qtbot.addWidget(dlg)
     assert dlg.key_edit.text() == "sk-ant-old"
     dlg.provider_combo.setCurrentIndex(dlg.provider_combo.findData("openai"))
-    assert dlg.key_edit.text() == "" and dlg.model() == "gpt-6-astra"
+    assert dlg.key_edit.text() == "" and dlg.model() == "gpt-6.1-terra"
     dlg.key_edit.setText("sk-openai")
     dlg.model_combo.setEditText("gpt-new-model")  # 一覧にないモデル名も入力できる
     dlg.provider_combo.setCurrentIndex(dlg.provider_combo.findData("custom"))
