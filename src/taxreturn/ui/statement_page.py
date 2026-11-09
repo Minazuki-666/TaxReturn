@@ -163,7 +163,7 @@ class StatementPage(QWidget):
             il.addWidget(w, 2, col)
         il.addWidget(self.save_settings_button, 2, 3)
         il.addWidget(label("在庫のない事業では棚卸高は0円のままで構いません。期首は前年の期末から自動で入ります。",
-                           "cardHint"), 3, 0, 1, 4)
+                           "cardHint", wrap=True), 3, 0, 1, 4)
 
         # ---- 確認事項
         self.warnings_card = Card()
@@ -217,7 +217,7 @@ class StatementPage(QWidget):
         assert st is not None
         self._clear(self.warnings_layout)
         for msg in st.warnings:
-            self.warnings_layout.addWidget(label(f"⚠️  {msg}"))
+            self.warnings_layout.addWidget(label(f"⚠️  {msg}", wrap=True))
         self.warnings_card.setVisible(bool(st.warnings))
 
         self._clear(self.body_layout)
@@ -258,7 +258,7 @@ class StatementPage(QWidget):
             self._add_table(title, heads, data, {2, 3}, "該当する取引はありません")
         self.body_layout.addWidget(label(
             "欄番号は令和7年分の様式に合わせています。様式は年分ごとに改訂されることがあるため、"
-            "転記の際はその年分の様式と照らし合わせてください。", "cardHint"))
+            "転記の際はその年分の様式と照らし合わせてください。", "cardHint", wrap=True))
         self.body_layout.addStretch(1)
 
     def _add_table(self, title: str, headers: list[str], rows: list[list], numeric: set[int],

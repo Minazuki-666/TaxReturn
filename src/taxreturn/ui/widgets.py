@@ -33,10 +33,13 @@ def button(text: str, variant: str | None = None, *, tooltip: str = "") -> QPush
     return b
 
 
-def label(text: str = "", name: str | None = None) -> QLabel:
+def label(text: str = "", name: str | None = None, *, wrap: bool = False) -> QLabel:
+    """ラベルを作る。wrap=True なら幅に合わせて折り返す（長い説明文がはみ出さないように）。"""
     lb = QLabel(text)
     if name:
         lb.setObjectName(name)
+    if wrap:
+        lb.setWordWrap(True)
     return lb
 
 
