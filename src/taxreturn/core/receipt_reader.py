@@ -1,10 +1,14 @@
 """証憑（レシート・領収書の写真や PDF）から取引の下書きを読み取る。
 
 読み取りの仕組みは ReceiptReader（read メソッドを持つもの）として差し替えられる。
-既定は Claude API（ClaudeReceiptReader）。読み取った結果はあくまで下書きで、
-利用者が入力画面で確認・修正してから保存する。
+使える AI の提供元（PROVIDERS）
+  anthropic  Claude API（ClaudeReceiptReader、既定）
+  openai     OpenAI（OpenAICompatibleReader、Chat Completions）
+  gemini     Google Gemini（同上。Gemini の OpenAI 互換エンドポイントを使う）
+  custom     その他の OpenAI 互換 API（URL を指定。OpenRouter や手元の Ollama など）
+読み取った結果はあくまで下書きで、利用者が入力画面で確認・修正してから保存する。
 
-API キーは環境変数 ANTHROPIC_API_KEY か、データフォルダの config.json に保存した値を使う。
+API キーは提供元ごとの環境変数（ANTHROPIC_API_KEY など）か、データフォルダの config.json に保存した値を使う。
 """
 
 from __future__ import annotations
@@ -12,10 +16,13 @@ from __future__ import annotations
 import base64
 import json
 import os
+import urllib.error
+import urllib.request
 from dataclasses import dataclass, field
 from datetime import date
 from pathlib import Path
-from typing import Protocol
+from types import SimpleNamespace
+from typing import Callable, Protocol
 
 from taxreturn.core.accounts import Category, Kind
 from taxreturn.core.ledger import Account
@@ -91,8 +98,85 @@ def save_config(data_dir: Path, **values) -> None:
         pass
 
 
-def api_key(data_dir: Path) -> str | None:
-    return os.environ.get("ANTHROPIC_API_KEY") or load_config(data_dir).get("anthropic_api_key") or None
+@dataclass(frozen=True)
+class Provider:
+    """読み取りに使える AI の提供元。"""
+
+    id: str
+    label: str
+    default_model: str
+    models: tuple[tuple[str, str], ...]  # (モデル ID, 表示名)。利用者は一覧にないモデル ID も入力できる
+    env: str | None = None  # API キーを読む環境変数
+    base_url: str | None = None  # OpenAI 互換 API の URL（custom は利用者が入力）
+    key_hint: str = ""
+    key_page: str = ""  # API キーを発行するページ
+
+
+PROVIDERS: dict[str, Provider] = {p.id: p for p in (
+    Provider("anthropic", "Anthropic（Claude）", DEFAULT_MODEL, (
+        ("claude-opus-5-5", "Claude Opus 5.5（精度重視）"),
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5（速さと費用のバランス）"),
+        ("claude-haiku-5-5", "Claude Haiku 5.5（最も安い）"),
+    ), env="ANTHROPIC_API_KEY", key_hint="sk-ant-…", key_page="https://console.anthropic.com"),
+    Provider("openai", "OpenAI（ChatGPT）", "gpt-6-astra", (
+        ("gpt-6-astra", "GPT-6 Astra"),
+    ), env="OPENAI_API_KEY", base_url="https://api.openai.com/v1", key_hint="sk-…",
+        key_page="https://platform.openai.com/api-keys"),
+    Provider("gemini", "Google（Gemini）", "gemini-3.8-flash", (
+        ("gemini-3.8-flash", "Gemini 3.8 Flash"),
+    ), env="GEMINI_API_KEY", base_url="https://generativelanguage.googleapis.com/v1beta/openai",
+        key_hint="AIza…", key_page="https://aistudio.google.com/apikey"),
+    Provider("custom", "その他（OpenAI 互換 API）", "", (), key_hint="不要な場合は空欄"),
+)}
+DEFAULT_PROVIDER = "anthropic"
+
+
+def provider_id(data_dir: Path) -> str:
+    pid = load_config(data_dir).get("provider")
+    return pid if pid in PROVIDERS else DEFAULT_PROVIDER
+
+
+def provider_settings(data_dir: Path, pid: str) -> dict:
+    """提供元ごとに保存した設定（api_key, model, base_url）。古い形式（Anthropic のみ）も読む。"""
+    cfg = load_config(data_dir)
+    s = dict((cfg.get("providers") or {}).get(pid) or {})
+    if pid == "anthropic":
+        s.setdefault("api_key", cfg.get("anthropic_api_key"))
+        s.setdefault("model", cfg.get("model"))
+    return {k: v for k, v in s.items() if v}
+
+
+def save_provider(data_dir: Path, pid: str, *, api_key: str | None = None, model: str | None = None,
+                  base_url: str | None = None, select: bool = True) -> None:
+    """提供元の設定を保存する（空の値は消す）。select なら読み取りにこの提供元を使う。"""
+    if pid not in PROVIDERS:
+        raise ValueError(pid)
+    cfg = load_config(data_dir)
+    providers = dict(cfg.get("providers") or {})
+    s = {"api_key": api_key, "model": model, "base_url": base_url}
+    if pid == "anthropic":  # 古い形式から移す
+        cfg.pop("anthropic_api_key", None)
+        cfg.pop("model", None)
+    s = {k: v.strip() for k, v in s.items() if v and v.strip()}
+    if s.get("model") == PROVIDERS[pid].default_model:
+        s.pop("model")
+    if s:
+        providers[pid] = s
+    else:
+        providers.pop(pid, None)
+    save_config(data_dir, providers=providers or None, provider=pid if select else cfg.get("provider"),
+                anthropic_api_key=None, model=None)
+
+
+def env_key(pid: str) -> str | None:
+    env = PROVIDERS[pid].env
+    return os.environ.get(env) or None if env else None
+
+
+def api_key(data_dir: Path, pid: str | None = None) -> str | None:
+    """API キー。環境変数があればそちらを優先する。"""
+    pid = pid or provider_id(data_dir)
+    return env_key(pid) or provider_settings(data_dir, pid).get("api_key") or None
 
 
 # ------------------------------------------------------------------ 入力ファイル
@@ -137,6 +221,45 @@ def content_block(path: Path) -> dict:
     return {"type": "image",
             "source": {"type": "base64", "media_type": media,
                        "data": base64.standard_b64encode(raw).decode("ascii")}}
+
+
+MAX_PDF_PAGES = 3
+
+
+def _pdf_page_images(path: Path) -> list[bytes]:
+    """PDF の先頭ページ（最大 MAX_PDF_PAGES 枚）を JPEG にする。PDF を直接受け付けない API 向け。"""
+    from PySide6.QtCore import QBuffer, QByteArray, QIODevice, QSize
+    from PySide6.QtPdf import QPdfDocument
+
+    doc = QPdfDocument()
+    if doc.load(str(path)) != QPdfDocument.Error.None_ or doc.pageCount() == 0:
+        raise ReadError("PDF を開けませんでした。")
+    out = []
+    for i in range(min(doc.pageCount(), MAX_PDF_PAGES)):
+        pt = doc.pagePointSize(i)
+        scale = MAX_IMAGE_EDGE / max(pt.width(), pt.height(), 1)
+        img = doc.render(i, QSize(max(1, round(pt.width() * scale)), max(1, round(pt.height() * scale))))
+        if img.isNull():
+            raise ReadError("PDF を画像にできませんでした。")
+        data = QByteArray()
+        buf = QBuffer(data)
+        buf.open(QIODevice.WriteOnly)
+        img.convertToFormat(img.Format.Format_RGB32).save(buf, "JPEG", 90)
+        out.append(bytes(data))
+    doc.close()
+    return out
+
+
+def image_urls(path: Path) -> list[str]:
+    """証憑を data URL の画像にする（OpenAI 互換 API 用。PDF はページごとの画像にする）。"""
+    path = Path(path)
+    if path.suffix.lower() == ".pdf":
+        if path.stat().st_size > MAX_PDF_BYTES:
+            raise ReadError("PDF が大きすぎます（30MB まで）。")
+        pages = _pdf_page_images(path)
+        return [f"data:image/jpeg;base64,{base64.standard_b64encode(b).decode('ascii')}" for b in pages]
+    src = content_block(path)["source"]
+    return [f"data:{src['media_type']};base64,{src['data']}"]
 
 
 # ------------------------------------------------------------------ 指示と出力形式
@@ -254,6 +377,15 @@ def to_draft(data: dict, accounts: list[Account]) -> ReceiptDraft:
     return ReceiptDraft(kind, tx_date, str(data.get("counterparty", "")).strip(), total, items, notes)
 
 
+def _account_prompt(accounts: list[Account]) -> tuple[list[str], str]:
+    usable = selectable_accounts(accounts)
+    lines = "\n".join(f"- {a.name}（{'収入' if a.category is Category.INCOME else '支出'}）" for a in usable)
+    return [a.name for a in usable], lines
+
+
+USER_TEXT = "科目一覧:\n{accounts}\n\nこの証憑を読み取ってください。"
+
+
 # ------------------------------------------------------------------ Claude API
 class ClaudeReceiptReader:
     """Claude API で証憑を読む。出力は JSON スキーマで固定する（構造化出力）。"""
@@ -270,11 +402,7 @@ class ClaudeReceiptReader:
     def read(self, path: Path, accounts: list[Account]) -> ReceiptDraft:
         import anthropic
 
-        usable = selectable_accounts(accounts)
-        names = [a.name for a in usable]
-        account_list = "\n".join(
-            f"- {a.name}（{'収入' if a.category is Category.INCOME else '支出'}）" for a in usable
-        )
+        names, account_list = _account_prompt(accounts)
         request = dict(
             model=self.model,
             max_tokens=16000,
@@ -283,7 +411,7 @@ class ClaudeReceiptReader:
                 "role": "user",
                 "content": [
                     content_block(path),
-                    {"type": "text", "text": f"科目一覧:\n{account_list}\n\nこの証憑を読み取ってください。"},
+                    {"type": "text", "text": USER_TEXT.format(accounts=account_list)},
                 ],
             }],
             output_config={"format": {"type": "json_schema", "schema": output_schema(names)}},
@@ -322,10 +450,128 @@ class ClaudeReceiptReader:
         return to_draft(data, accounts)
 
 
+# ------------------------------------------------------------------ OpenAI 互換 API
+# (url, headers, body) を受けて (HTTP ステータス, 応答の JSON) を返す関数。テストでは偽物に差し替える
+Transport = Callable[[str, dict, dict], tuple[int, dict]]
+
+
+def _urllib_transport(url: str, headers: dict, body: dict) -> tuple[int, dict]:
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
+    try:
+        with urllib.request.urlopen(req, timeout=180) as r:
+            return r.status, json.loads(r.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            payload = json.loads(e.read().decode("utf-8"))
+        except ValueError:
+            payload = {}
+        return e.code, payload if isinstance(payload, dict) else {}
+
+
+def _error_message(payload: dict) -> str:
+    err = payload.get("error") if isinstance(payload, dict) else None
+    if isinstance(err, list) and err:
+        err = err[0].get("error", err[0]) if isinstance(err[0], dict) else err[0]
+    if isinstance(err, dict):
+        return str(err.get("message") or "")
+    return str(err or "")
+
+
+class OpenAICompatibleReader:
+    """OpenAI の Chat Completions 形式の API で証憑を読む（OpenAI・Gemini・その他の互換 API）。
+
+    出力は response_format の JSON スキーマ（strict）で固定する。PDF はページごとの画像にして送る。
+    """
+
+    def __init__(self, api_key: str | None, model: str, base_url: str, transport: Transport | None = None):
+        if not model:
+            raise ReadError("モデルが設定されていません。「設定」でモデル名を入力してください。")
+        if not base_url:
+            raise ReadError("API の URL が設定されていません。「設定」で入力してください。")
+        self.api_key = api_key
+        self.model = model
+        self.base_url = base_url.rstrip("/")
+        self.transport = transport or _urllib_transport
+        self.last_usage = None
+
+    def request_body(self, path: Path, accounts: list[Account]) -> dict:
+        names, account_list = _account_prompt(accounts)
+        content = [{"type": "image_url", "image_url": {"url": u}} for u in image_urls(path)]
+        content.append({"type": "text", "text": USER_TEXT.format(accounts=account_list)})
+        return {
+            "model": self.model,
+            "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": content}],
+            "response_format": {"type": "json_schema", "json_schema": {
+                "name": "receipt", "strict": True, "schema": output_schema(names)}},
+        }
+
+    def read(self, path: Path, accounts: list[Account]) -> ReceiptDraft:
+        body = self.request_body(path, accounts)
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        try:
+            status, payload = self.transport(f"{self.base_url}/chat/completions", headers, body)
+        except (urllib.error.URLError, TimeoutError, OSError) as e:
+            raise ReadError("API に接続できませんでした。インターネット接続と URL を確認してください。") from e
+        if status != 200:
+            detail = _error_message(payload)
+            if status == 401:
+                raise ReadError("API キーが正しくありません。設定を確認してください。")
+            if status == 403:
+                raise ReadError(f"この API キーではこのモデルを使えません。{detail}".strip())
+            if status == 404:
+                raise ReadError(f"モデル「{self.model}」または API の URL が見つかりません。設定を確認してください。")
+            if status == 429:
+                raise ReadError("API の利用上限に達しました。しばらく待ってからやり直してください。")
+            if status == 400:
+                raise ReadError(f"読み取れませんでした（{detail or 'リクエストが受け付けられませんでした'}）。"
+                                "このモデルが画像や JSON 形式の出力に対応しているか確認してください。")
+            raise ReadError(f"API でエラーが起きました（{status}）。時間をおいてやり直してください。")
+
+        try:
+            choice = payload["choices"][0]
+            message = choice["message"]
+        except (KeyError, IndexError, TypeError) as e:
+            raise ReadError("読み取り結果を解釈できませんでした。もう一度試してください。") from e
+        if message.get("refusal"):
+            raise ReadError("この証憑は読み取れませんでした。手で入力してください。")
+        if choice.get("finish_reason") == "length":
+            raise ReadError("読み取り結果が長すぎて途中で切れました。明細の少ない証憑で試してください。")
+        usage = payload.get("usage") or {}
+        self.last_usage = SimpleNamespace(input_tokens=usage.get("prompt_tokens", 0),
+                                          output_tokens=usage.get("completion_tokens", 0))
+        text = message.get("content") or ""
+        if isinstance(text, list):  # 一部の互換 API は content を部品の配列で返す
+            text = "".join(p.get("text", "") for p in text if isinstance(p, dict))
+        text = text.strip()
+        if text.startswith("```"):  # JSON をコードブロックで囲んで返すモデルへの備え
+            text = text.strip("`").removeprefix("json").strip()
+        try:
+            data = json.loads(text)
+        except ValueError as e:
+            raise ReadError("読み取り結果を解釈できませんでした。もう一度試してください。") from e
+        return to_draft(data, accounts)
+
+
+def make_reader(pid: str, key: str | None, model: str | None = None, base_url: str | None = None,
+                **kw) -> ReceiptReader:
+    """提供元・キー・モデルから読み取りの仕組みを作る。"""
+    p = PROVIDERS[pid]
+    model = model or p.default_model
+    if pid == "anthropic":
+        return ClaudeReceiptReader(key or "", model, **kw)
+    return OpenAICompatibleReader(key, model, base_url or p.base_url or "", **kw)
+
+
 def default_reader(data_dir: Path) -> ReceiptReader | None:
-    """設定された読み取りの仕組みを返す。API キーがなければ None。"""
-    key = api_key(data_dir)
-    if not key:
+    """設定された読み取りの仕組みを返す。必要な設定（API キーなど）がなければ None。"""
+    pid = provider_id(data_dir)
+    s = provider_settings(data_dir, pid)
+    key = api_key(data_dir, pid)
+    if pid == "custom":
+        if not (s.get("base_url") and s.get("model")):
+            return None
+    elif not key:
         return None
-    model = load_config(data_dir).get("model") or DEFAULT_MODEL
-    return ClaudeReceiptReader(key, model)
+    return make_reader(pid, key, s.get("model"), s.get("base_url"))

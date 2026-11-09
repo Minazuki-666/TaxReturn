@@ -1,33 +1,53 @@
-"""設定：証憑の読み取りに使う Claude API のキーとモデル。"""
+"""設定：証憑の読み取り（AI の提供元・API キー・モデル）、表示、データの保存先とバックアップ。"""
 
 from __future__ import annotations
 
-import os
+from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtWidgets import QComboBox, QDialog, QHBoxLayout, QLineEdit, QVBoxLayout, QWidget
-
-from taxreturn.core import receipt_reader
-from taxreturn.ui.widgets import button, label
-
-MODELS = (
-    ("claude-opus-5-5", "Claude Opus 5.5（精度重視・既定）"),
-    ("claude-sonnet-5-5", "Claude Sonnet 5.5（速さと費用のバランス）"),
-    ("claude-haiku-5-5", "Claude Haiku 5.5（最も安い）"),
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QHBoxLayout,
+    QLineEdit,
+    QMessageBox,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
 )
+
+from taxreturn.core import backup
+from taxreturn.core import receipt_reader as rr
+from taxreturn.core.ledger import Ledger
+from taxreturn.ui import app_settings, theme
+from taxreturn.ui.widgets import button, label
 
 
 class SettingsDialog(QDialog):
-    def __init__(self, data_dir: Path, parent: QWidget | None = None):
+    """提供元を切り替えると、その提供元のキー・モデル・URL を表示する（入力途中の値は提供元ごとに保つ）。"""
+
+    def __init__(self, data_dir: Path, parent: QWidget | None = None, ledger: Ledger | None = None):
         super().__init__(parent)
         self.data_dir = Path(data_dir)
+        self.ledger = ledger
         self.setWindowTitle("設定")
-        self.setMinimumWidth(560)
-        cfg = receipt_reader.load_config(self.data_dir)
+        self.setMinimumWidth(600)
+        cfg = rr.load_config(self.data_dir)
+        # 提供元ごとの入力値（保存前の編集も含む）
+        self.values = {pid: rr.provider_settings(self.data_dir, pid) for pid in rr.PROVIDERS}
+        self._shown: str | None = None
 
-        self.key_edit = QLineEdit(placeholderText="sk-ant-…")
+        self.provider_combo = QComboBox()
+        for p in rr.PROVIDERS.values():
+            self.provider_combo.addItem(p.label, p.id)
+
+        self.key_edit = QLineEdit()
         self.key_edit.setEchoMode(QLineEdit.Password)
-        self.key_edit.setText(cfg.get("anthropic_api_key", ""))
         self.show_key = button("表示", "ghost")
         self.show_key.setCheckable(True)
         self.show_key.toggled.connect(
@@ -37,20 +57,49 @@ class SettingsDialog(QDialog):
         key_row.addWidget(self.show_key)
 
         self.model_combo = QComboBox()
-        for model_id, name in MODELS:
-            self.model_combo.addItem(name, model_id)
-        current = cfg.get("model") or receipt_reader.DEFAULT_MODEL
-        idx = self.model_combo.findData(current)
-        if idx < 0:
-            self.model_combo.addItem(current, current)
-            idx = self.model_combo.count() - 1
-        self.model_combo.setCurrentIndex(idx)
+        self.model_combo.setEditable(True)  # 一覧にない新しいモデルも入力できる
+        self.url_label = label("API の URL", "fieldLabel")
+        self.url_edit = QLineEdit(placeholderText="例：https://openrouter.ai/api/v1、http://localhost:11434/v1")
 
-        env_note = label("", "cardHint")
-        env_note.setWordWrap(True)
-        if os.environ.get("ANTHROPIC_API_KEY"):
-            env_note.setText("環境変数 ANTHROPIC_API_KEY が設定されているため、そちらが優先されます。")
-        env_note.setVisible(bool(env_note.text()))
+        self.provider_hint = label("", "cardHint")
+        self.provider_hint.setWordWrap(True)
+        self.provider_hint.setOpenExternalLinks(True)
+        self.env_note = label("", "cardHint")
+        self.env_note.setWordWrap(True)
+
+        self.auto_read_check = QCheckBox("証憑を入れたらすぐに読み取る（「読み取って入力」を押さなくてよい）")
+        self.auto_read_check.setChecked(bool(cfg.get("auto_read")))
+
+        self.theme_combo = QComboBox()
+        for key, name in theme.THEMES:
+            self.theme_combo.addItem(name, key)
+        self.theme_combo.setCurrentIndex(max(0, self.theme_combo.findData(cfg.get("theme") or "system")))
+
+        self.data_dir_label = label(str(self.data_dir), "cardHint")
+        self.data_dir_label.setWordWrap(True)
+        self.data_dir_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        open_dir = button("開く", "ghost")
+        open_dir.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.data_dir))))
+        change_dir = button("保存先を変更…", "ghost")
+        change_dir.clicked.connect(self.choose_data_dir)
+        dir_row = QHBoxLayout()
+        dir_row.addWidget(self.data_dir_label, 1)
+        dir_row.addWidget(open_dir)
+        dir_row.addWidget(change_dir)
+        self.new_dir: Path | None = None
+        self.dir_note = label("", "cardHint")
+        self.dir_note.setWordWrap(True)
+        self.dir_note.setVisible(False)
+
+        self.backup_button = button("バックアップを作成…", "ghost")
+        self.backup_button.clicked.connect(self.make_backup)
+        self.backup_button.setEnabled(ledger is not None)
+        self.backup_status = label("", "cardHint")
+        self.backup_status.setWordWrap(True)
+        self._show_last_backup(cfg.get("last_backup"))
+        backup_row = QHBoxLayout()
+        backup_row.addWidget(self.backup_button)
+        backup_row.addWidget(self.backup_status, 1)
 
         save = button("保存", "primary")
         save.clicked.connect(self._save)
@@ -61,33 +110,164 @@ class SettingsDialog(QDialog):
         footer.addWidget(cancel)
         footer.addWidget(save)
 
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(26, 22, 26, 20)
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(26, 22, 26, 8)
         lay.setSpacing(8)
         lay.addWidget(label("設定", "pageTitle"))
         lay.addSpacing(8)
-        lay.addWidget(label("証憑の読み取り（Claude API）", "sectionTitle"))
+        lay.addWidget(label("証憑の読み取り（AI）", "sectionTitle"))
         hint = label(
-            "「読み取って入力」を使うには Anthropic の API キーが必要です（https://console.anthropic.com で発行）。"
-            "読み取りのたびに証憑の画像・PDF が Anthropic に送られ、API の利用料がかかります。"
-            "キーはデータフォルダの config.json に保存されます。", "cardHint")
+            "「読み取って入力」は、証憑の画像・PDF を下で選んだ会社の AI に送って読み取ります。"
+            "API の利用料はその会社に支払います。キーはデータフォルダの config.json に保存されます。", "cardHint")
         hint.setWordWrap(True)
         lay.addWidget(hint)
         lay.addSpacing(6)
+        lay.addWidget(label("使う AI", "fieldLabel"))
+        lay.addWidget(self.provider_combo)
+        lay.addWidget(self.provider_hint)
+        lay.addSpacing(4)
+        lay.addWidget(self.url_label)
+        lay.addWidget(self.url_edit)
         lay.addWidget(label("API キー", "fieldLabel"))
         lay.addLayout(key_row)
-        lay.addWidget(env_note)
-        lay.addSpacing(6)
+        lay.addWidget(self.env_note)
+        lay.addSpacing(4)
         lay.addWidget(label("モデル", "fieldLabel"))
         lay.addWidget(self.model_combo)
+        lay.addWidget(self.auto_read_check)
+
         lay.addSpacing(14)
-        lay.addLayout(footer)
+        lay.addWidget(label("表示", "sectionTitle"))
+        lay.addWidget(label("テーマ", "fieldLabel"))
+        lay.addWidget(self.theme_combo)
+
+        lay.addSpacing(14)
+        lay.addWidget(label("データ", "sectionTitle"))
+        dir_hint = label(
+            "帳簿と証憑はこのフォルダに保存されます。帳簿や領収書は申告後も5〜7年の保存が必要な場合があるため、"
+            "ときどきバックアップを作成して別の場所（USB メモリやクラウド）に保管してください。", "cardHint")
+        dir_hint.setWordWrap(True)
+        lay.addWidget(dir_hint)
+        lay.addWidget(label("保存先", "fieldLabel"))
+        lay.addLayout(dir_row)
+        lay.addWidget(self.dir_note)
+        lay.addWidget(label("バックアップ", "fieldLabel"))
+        lay.addLayout(backup_row)
+        lay.addStretch(1)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setWidget(body)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(scroll, 1)
+        footer.setContentsMargins(26, 8, 26, 20)
+        outer.addLayout(footer)
+        self.resize(640, 760)
+
+        self.provider_combo.currentIndexChanged.connect(lambda _i: self._show_provider(self.provider()))
+        self.provider_combo.setCurrentIndex(self.provider_combo.findData(rr.provider_id(self.data_dir)))
+        self._show_provider(self.provider())
+
+    def provider(self) -> str:
+        return self.provider_combo.currentData()
+
+    def model(self) -> str:
+        text = self.model_combo.currentText().strip()
+        idx = self.model_combo.findText(text)
+        return self.model_combo.itemData(idx) if idx >= 0 else text
+
+    def _keep_inputs(self) -> None:
+        if self._shown is not None:
+            self.values[self._shown] = {"api_key": self.key_edit.text().strip(), "model": self.model(),
+                                        "base_url": self.url_edit.text().strip()}
+
+    def _show_provider(self, pid: str) -> None:
+        self._keep_inputs()
+        self._shown = pid
+        p = rr.PROVIDERS[pid]
+        v = self.values.get(pid, {})
+        self.key_edit.setPlaceholderText(p.key_hint)
+        self.key_edit.setText(v.get("api_key", ""))
+        self.model_combo.clear()
+        for model_id, name in p.models:
+            self.model_combo.addItem(f"{name}{'・既定' if model_id == p.default_model else ''}", model_id)
+        current = v.get("model") or p.default_model
+        idx = self.model_combo.findData(current)
+        if idx >= 0:
+            self.model_combo.setCurrentIndex(idx)
+        else:
+            self.model_combo.setEditText(current)
+        custom = pid == "custom"
+        self.url_label.setVisible(custom)
+        self.url_edit.setVisible(custom)
+        self.url_edit.setText(v.get("base_url", ""))
+        if custom:
+            self.provider_hint.setText(
+                "OpenAI の Chat Completions と同じ形式の API（OpenRouter、手元の Ollama など）を使います。"
+                "画像の入力と JSON スキーマでの出力に対応したモデルを指定してください。")
+        else:
+            self.provider_hint.setText(f'API キーは <a href="{p.key_page}">{p.key_page}</a> で発行できます。'
+                                       "モデル欄には一覧にないモデル名も入力できます。")
+        env = rr.env_key(pid)
+        self.env_note.setText(f"環境変数 {p.env} が設定されているため、そちらが優先されます。" if env else "")
+        self.env_note.setVisible(bool(env))
+
+    # ------------------------------------------------------------ データ
+    def _show_last_backup(self, stamp: str | None) -> None:
+        if stamp:
+            self.backup_status.setText(f"前回のバックアップ：{stamp}")
+        else:
+            self.backup_status.setText("まだバックアップを作成していません。")
+
+    def make_backup(self, dest: Path | None = None) -> backup.BackupResult | None:
+        if self.ledger is None:
+            return None
+        if dest is None:
+            name, _ = QFileDialog.getSaveFileName(
+                self, "バックアップの保存先", str(Path.home() / backup.default_name()), "ZIP (*.zip)")
+            if not name:
+                return None
+            dest = Path(name)
+        try:
+            result = backup.create_backup(self.ledger, dest)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "バックアップできませんでした", str(e))
+            return None
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+        rr.save_config(self.data_dir, last_backup=stamp)
+        self._show_last_backup(f"{stamp}（{result.files} ファイル、{result.size / 1_000_000:.1f} MB）")
+        return result
+
+    def choose_data_dir(self, path: Path | None = None) -> None:
+        if path is None:
+            name = QFileDialog.getExistingDirectory(self, "データの保存先", str(self.data_dir))
+            if not name:
+                return
+            path = Path(name)
+        self.new_dir = path
+        has_data = (path / Ledger.DB_NAME).exists()
+        self.dir_note.setText(
+            f"保存すると、次に起動したときから「{path}」を使います。"
+            + ("このフォルダの帳簿を開きます。" if has_data else
+               "このフォルダは空なので新しい帳簿になります。今のデータを移すには、"
+               "バックアップを作成してこのフォルダに展開してください。"))
+        self.dir_note.setVisible(True)
 
     def _save(self) -> None:
-        model = self.model_combo.currentData()
-        receipt_reader.save_config(
-            self.data_dir,
-            anthropic_api_key=self.key_edit.text().strip() or None,
-            model=None if model == receipt_reader.DEFAULT_MODEL else model,
-        )
+        self._keep_inputs()
+        current = self.provider()
+        for pid, v in self.values.items():
+            rr.save_provider(self.data_dir, pid, api_key=v.get("api_key"), model=v.get("model"),
+                             base_url=v.get("base_url"), select=pid == current)
+        choice = self.theme_combo.currentData()
+        rr.save_config(self.data_dir, auto_read=True if self.auto_read_check.isChecked() else None,
+                       theme=None if choice == "system" else choice)
+        app = QApplication.instance()
+        if app is not None:
+            theme.apply(app, theme.dark_for(choice, app))
+        if self.new_dir is not None and self.new_dir != self.data_dir:
+            app_settings.set_saved_data_dir(self.new_dir)
         self.accept()

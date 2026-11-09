@@ -556,7 +556,7 @@ class MainWindow(QMainWindow):
     def open_settings(self) -> None:
         from taxreturn.ui.settings_dialog import SettingsDialog
 
-        SettingsDialog(self.ledger.data_dir, self).exec()
+        SettingsDialog(self.ledger.data_dir, self, ledger=self.ledger).exec()
 
     def open_data_dir(self) -> None:
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.ledger.data_dir)))
