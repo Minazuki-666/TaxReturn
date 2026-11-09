@@ -1,6 +1,6 @@
-"""年分ごとに変わる所得税の規定（給与所得控除と、扶養などの所得要件）。
+"""年分ごとに変わる所得税の規定（給与所得控除）。
 
-令和7年度・令和8年度の税制改正で、給与所得控除の最低保障額と扶養親族等の所得要件が
+令和7年度・令和8年度の税制改正で、給与所得控除の最低保障額が
 年分ごとに変わったため、年分をキーにして持つ。
 
 出典
@@ -21,17 +21,11 @@ class YearRules:
     year: int
     salary_min_deduction: int  # 給与所得控除の最低保障額
     salary_min_until: int  # この金額未満なら「収入 − 最低保障額」で計算する
-    dependent_limit: int  # 扶養親族・同一生計配偶者の合計所得金額の上限
-    specific_relative_limit: int  # 特定親族特別控除の対象となる合計所得金額の上限
-    working_student_limit: int  # 勤労学生控除の合計所得金額の上限
-    working_student_other_limit: int = 100_000  # 勤労学生：給与所得等以外の所得の上限
     known: bool = True  # False のときは、規定を収録していない年分に近い年の値を使っている
 
 
-_R7 = dict(salary_min_deduction=650_000, salary_min_until=1_900_000,
-           dependent_limit=580_000, specific_relative_limit=1_230_000, working_student_limit=850_000)
-_R8 = dict(salary_min_deduction=740_000, salary_min_until=2_200_000,
-           dependent_limit=620_000, specific_relative_limit=1_230_000, working_student_limit=890_000)
+_R7 = dict(salary_min_deduction=650_000, salary_min_until=1_900_000)
+_R8 = dict(salary_min_deduction=740_000, salary_min_until=2_200_000)
 _RULES = {2025: _R7, 2026: _R8, 2027: _R8}
 FIRST_YEAR, LAST_YEAR = min(_RULES), max(_RULES)
 

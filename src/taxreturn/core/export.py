@@ -196,10 +196,6 @@ def write_return_csv(r: TaxReturn, path: Path | str) -> None:
             w.writerow([f"必要経費：{name}", v])
         w.writerow(["必要経費 計", r.expenses])
         w.writerow(["差引金額", r.profit])
-        w.writerow([])
-        w.writerow(["扶養などの判定（目安）", "合計所得金額", r.total_income])
-        for c in r.checks:
-            w.writerow([c.title, "対象" if c.ok else "対象外", c.detail])
         if r.warnings:
             w.writerow([])
             w.writerow(["確認事項"])
@@ -250,9 +246,5 @@ def return_to_html(r: TaxReturn) -> str:
         out.append(f"<tr><td>必要経費：{e(name)}</td><td align='right'>{_yen(v)}</td></tr>")
     out.append(f"<tr class='total'><td>必要経費 計</td><td align='right'>{_yen(r.expenses)}</td></tr>")
     out.append(f"<tr class='total'><td>差引金額</td><td align='right'>{_yen(r.profit)}</td></tr></table>")
-    out.append(f"<h2>扶養などの判定（目安） 合計所得金額 {_yen(r.total_income)}円</h2><table width='100%'>")
-    for c in r.checks:
-        out.append(f"<tr><td>{e(c.title)}</td><td>{'対象' if c.ok else '対象外'}</td>"
-                   f"<td class='muted'>{e(c.detail)}</td></tr>")
-    out.append("</table></body></html>")
+    out.append("</body></html>")
     return "\n".join(out)
