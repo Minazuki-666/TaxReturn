@@ -4,7 +4,7 @@
     python tools/receipt_eval/run_eval.py                      # 3モデル × 同梱サンプル × 1回
     python tools/receipt_eval/run_eval.py --repeat 3 --models claude-sonnet-5-5 claude-haiku-5-5
     python tools/receipt_eval/run_eval.py --samples ~/receipts  # 自分のレシート（画像＋正解 JSON）
-    python tools/receipt_eval/run_eval.py --models claude-sonnet-5-5 openai:gpt-6-astra gemini:gemini-3.8-flash
+    python tools/receipt_eval/run_eval.py --models claude-sonnet-5-5 openai:gpt-6.1-terra gemini:gemini-flash-latest
 
 他社のモデルは「提供元:モデル」と書く（openai / gemini。キーは OPENAI_API_KEY / GEMINI_API_KEY）。
 OpenAI 互換の任意の API は custom:モデル と --base-url で指定する（キーは CUSTOM_API_KEY、なくてもよい）。

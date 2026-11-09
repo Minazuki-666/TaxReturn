@@ -230,7 +230,7 @@ def test_openai_reader_request_and_result(ledger, receipt):
     url, headers, body = t.calls[0]
     assert url == "https://api.openai.com/v1/chat/completions"
     assert headers["Authorization"] == "Bearer sk-x"
-    assert body["model"] == "gpt-6-astra"
+    assert body["model"] == "gpt-6.1-terra"
     fmt = body["response_format"]
     assert fmt["type"] == "json_schema" and fmt["json_schema"]["strict"] is True
     user = body["messages"][1]["content"]
@@ -243,7 +243,7 @@ def test_gemini_and_custom_urls(ledger, receipt):
     t = FakeTransport(payload=chat_payload("```json\n" + json.dumps(amazon_json()) + "\n```"))
     rr.make_reader("gemini", "AIza", transport=t).read(receipt, ledger.accounts())
     assert t.calls[0][0] == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
-    assert t.calls[0][2]["model"] == "gemini-3.8-flash"
+    assert t.calls[0][2]["model"] == "gemini-flash-latest"
     rr.make_reader("custom", None, "qwen-vl", "http://localhost:11434/v1/", transport=t).read(
         receipt, ledger.accounts())
     assert t.calls[1][0] == "http://localhost:11434/v1/chat/completions"
@@ -287,12 +287,21 @@ def test_openai_reader_errors(ledger, receipt, transport, msg):
 def test_provider_config(tmp_path, monkeypatch):
     for env in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"):
         monkeypatch.delenv(env, raising=False)
-    rr.save_provider(tmp_path, "gemini", api_key="AIza-1", model="gemini-3.8-flash")
+    rr.save_provider(tmp_path, "gemini", api_key="AIza-1", model="gemini-flash-latest")
     assert rr.provider_id(tmp_path) == "gemini"
     assert rr.provider_settings(tmp_path, "gemini") == {"api_key": "AIza-1"}  # 既定モデルは保存しない
     reader = rr.default_reader(tmp_path)
-    assert isinstance(reader, rr.OpenAICompatibleReader) and reader.model == "gemini-3.8-flash"
+    assert isinstance(reader, rr.OpenAICompatibleReader) and reader.model == "gemini-flash-latest"
     monkeypatch.setenv("GEMINI_API_KEY", "AIza-env")
     assert rr.api_key(tmp_path) == "AIza-env"
     rr.save_provider(tmp_path, "custom", model="m")  # URL がないと使えない
     assert rr.default_reader(tmp_path) is None
+
+
+def test_provider_model_choices():
+    ids = lambda pid: [m for m, _ in rr.PROVIDERS[pid].models]  # noqa: E731
+    assert ids("openai") == ["gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna"]
+    assert ids("gemini") == ["gemini-flash-latest", "gemini-flash-lite-latest"]
+    assert ids("anthropic")[0] == rr.DEFAULT_MODEL == "claude-sonnet-5-5"
+    for p in rr.PROVIDERS.values():
+        assert not p.models or p.default_model in ids(p.id)
