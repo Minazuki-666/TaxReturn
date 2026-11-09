@@ -218,3 +218,18 @@ def test_theme_applies(qtbot):
         assert theme.apply(app, dark=False) is theme.LIGHT
     finally:
         app.setStyleSheet(old)
+
+
+def test_dropping_executable_is_refused(qtbot, ledger, tmp_path):
+    dlg = TransactionDialog(ledger)
+    qtbot.addWidget(dlg)
+    exe = tmp_path / "領収書.pdf.exe"
+    exe.write_bytes(b"MZ")
+    dlg.set_evidence_file(exe)
+    assert dlg.evidence_file() is None
+    assert "証憑にできません" in dlg.read_status.text()
+    pdf = tmp_path / "領収書.pdf"
+    pdf.write_bytes(b"%PDF-1.4")
+    dlg.auto_read = False
+    dlg.set_evidence_file(pdf)
+    assert dlg.evidence_file() == pdf

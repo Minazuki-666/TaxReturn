@@ -29,16 +29,18 @@ from taxreturn.core.accounts import Category, Kind
 from taxreturn.core.depreciation import SMALL_ASSET_LIMIT
 from taxreturn.core import receipt_reader
 from taxreturn.core.ledger import (
+    EVIDENCE_SUFFIXES,
     Ledger,
     LedgerError,
     LineDraft,
     Transaction,
     TransactionDraft,
     booked_amount,
+    is_evidence_suffix,
 )
 from taxreturn.ui.widgets import DropZone, Segment, button, label, repolish
 
-EVIDENCE_FILTER = "証憑ファイル (*.jpg *.jpeg *.png *.heic *.webp *.pdf);;すべてのファイル (*)"
+EVIDENCE_FILTER = "証憑ファイル (" + " ".join(f"*{x}" for x in sorted(EVIDENCE_SUFFIXES)) + ")"
 MAX_YEN = 2_000_000_000
 
 # 明細行の列幅（見出しと行で揃える）
@@ -460,7 +462,10 @@ class TransactionDialog(QDialog):
         if isinstance(change, Path):
             return change
         if change is None and self.tx is not None and self.tx.evidence is not None:
-            return self.ledger.evidence_path(self.tx.evidence)
+            try:
+                return self.ledger.evidence_path(self.tx.evidence)
+            except LedgerError:
+                return None
         return None
 
     # ------------------------------------------------------------ 読み取り
@@ -549,6 +554,11 @@ class TransactionDialog(QDialog):
             self.set_evidence_file(Path(path))
 
     def set_evidence_file(self, path: Path) -> None:
+        if not is_evidence_suffix(path):
+            self._show_read_status(
+                f"この種類のファイル（{path.suffix or '拡張子なし'}）は証憑にできません。"
+                "写真（JPEG・PNG・HEIC など）か PDF にしてください。", "warn")
+            return
         self._evidence_change = path
         self._update_evidence()
         if self.auto_read:

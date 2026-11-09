@@ -16,6 +16,30 @@ DEPRECIATION_HEADERS = (
 )
 
 
+_FORMULA_START = ("=", "+", "-", "@", "\t", "\r")
+
+
+def safe_cell(value):
+    """Excel が数式として実行しないようにする（CSV インジェクション対策）。
+
+    = + - @ などで始まる文字列は先頭に ' を付ける。数値はそのまま。
+    資産名・支払者名など利用者や AI が入れた文字が入るため。
+    """
+    if isinstance(value, str) and len(value) > 1 and value.startswith(_FORMULA_START):
+        return "'" + value
+    return value
+
+
+class _SafeWriter:
+    """csv.writer と同じ使い方で、文字列のセルに safe_cell をかけて書く。"""
+
+    def __init__(self, f):
+        self._w = csv.writer(f)
+
+    def writerow(self, row) -> None:
+        self._w.writerow([safe_cell(v) for v in row])
+
+
 def _dep_values(r) -> tuple:
     return (r.name, r.quantity, r.acquired, r.cost, r.base, r.method, r.useful_life, r.rate, r.months,
             r.ordinary, r.special, r.total, r.business_ratio, r.expensed, r.closing, r.note)
@@ -24,7 +48,7 @@ def _dep_values(r) -> tuple:
 def write_csv(st: Statement, path: Path | str) -> None:
     """Excel でそのまま開けるよう UTF-8（BOM 付き）で書き出す。"""
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
-        w = csv.writer(f)
+        w = _SafeWriter(f)
         w.writerow([f"{st.year}年分 収支内訳書（一般用）記入値"])
         w.writerow([])
         w.writerow(["1ページ目"])
@@ -152,7 +176,7 @@ RETURN_NOTE = ("帳簿と源泉徴収票から計算した値です。所得控�
 
 def write_return_csv(r: TaxReturn, path: Path | str) -> None:
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
-        w = csv.writer(f)
+        w = _SafeWriter(f)
         w.writerow([f"{r.year}年分 確定申告書 記入値（{r.income_type.label}＋給与所得）"])
         w.writerow([RETURN_NOTE])
         w.writerow([])

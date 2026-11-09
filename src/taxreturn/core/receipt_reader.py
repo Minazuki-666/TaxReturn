@@ -22,6 +22,7 @@ import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import urllib.error
 import urllib.parse
@@ -596,6 +597,7 @@ class OpenAICompatibleReader:
             raise ReadError("モデルが設定されていません。「設定」でモデル名を入力してください。")
         if not base_url:
             raise ReadError("API の URL が設定されていません。「設定」で入力してください。")
+        check_api_url(base_url)
         self.api_key = api_key
         self.model = model
         self.base_url = base_url.rstrip("/")
@@ -700,6 +702,14 @@ def _run(args: list[str], stdin: str, cwd: Path) -> tuple[int, str, str]:
     return p.returncode, p.stdout, p.stderr
 
 
+BATCH_UNSAFE = frozenset('&|<>^%!()\r\n')  # " は JSON に必ず含まれる。ほかの記号がなければ害はない
+
+
+def is_batch_file(exe: str) -> bool:
+    """cmd.exe を通して起動されるファイル（Windows の .cmd / .bat）か。"""
+    return sys.platform == "win32" and Path(exe).suffix.lower() in (".cmd", ".bat")
+
+
 class _CliReader:
     """手元のコマンドで証憑を読む共通部分。証憑は一時フォルダに写してから渡す。"""
 
@@ -719,6 +729,24 @@ class _CliReader:
             raise ReadError(f"{self.command} コマンドが見つかりません。{self.install_hint}")
         return exe
 
+    def check_args(self, args: list[str]) -> None:
+        """Windows で .cmd / .bat（npm で入れたコマンド）を呼ぶときの安全確認。
+
+        .cmd は cmd.exe を通して起動されるため、引数に & | < > ^ % ! ( ) や改行があると
+        別のコマンドとして実行されるおそれがある（「BatBadBut」と呼ばれる問題）。
+        引数には利用者が作った科目名も入るので、こうした文字があれば実行しない。
+        """
+        if not is_batch_file(args[0]):
+            return
+        for a in args[1:]:
+            bad = sorted({c for c in a if c in BATCH_UNSAFE})
+            if bad:
+                shown = " ".join("改行" if c in "\r\n" else c for c in bad)
+                raise ReadError(
+                    f"科目名などに Windows のコマンドで特別な意味を持つ記号（{shown}）が含まれているため、"
+                    f"{self.command} コマンドに渡せません。科目名からこの記号を外すか、"
+                    f"{self.command} をインストーラー版（.exe）で入れ直してください。")
+
     def read(self, path: Path, accounts: list[Account]) -> ReceiptDraft:
         exe = self.executable()
         with tempfile.TemporaryDirectory(prefix="taxreturn-") as tmp:
@@ -727,7 +755,9 @@ class _CliReader:
             names, account_list = _account_prompt(accounts)
             prompt = CLI_PROMPT.format(accounts=account_list, files="、".join(f.name for f in files))
             schema = output_schema(names)
-            code, out, err = self.runner(self.args(exe, files, schema, work), prompt, work)
+            args = self.args(exe, files, schema, work)
+            self.check_args(args)
+            code, out, err = self.runner(args, prompt, work)
             data = self.parse(code, out, err, work)
         return to_draft(data, accounts)
 
@@ -859,6 +889,22 @@ def is_local_url(url: str | None) -> bool:
     except ValueError:
         return False
     return ip.is_loopback or ip.is_private or ip.is_link_local
+
+
+def check_api_url(url: str) -> None:
+    """API の URL が安全に使えるか確かめる。暗号化しない http:// は手元（この PC・家庭内）の AI だけ許す。
+
+    インターネット上の API に http:// で送ると、API キーと証憑が暗号化されずに流れるため。
+    """
+    scheme = urllib.parse.urlparse(url).scheme.lower()
+    if scheme == "https":
+        return
+    if scheme == "http" and is_local_url(url):
+        return
+    if scheme == "http":
+        raise ReadError("インターネット上の API には https:// で始まる URL を指定してください"
+                        "（http:// は暗号化されないため、手元の AI だけに使えます）。")
+    raise ReadError("API の URL は https:// で始まるものを指定してください。")
 
 
 def sends_outside(pid: str, base_url: str | None = None) -> bool:

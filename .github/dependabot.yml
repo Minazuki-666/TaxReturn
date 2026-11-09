@@ -1,0 +1,21 @@
+# 依存パッケージと GitHub Actions に、更新（とくにセキュリティ修正）が出たら PR を作る
+# https://docs.github.com/en/code-security/dependabot/working-with-dependabot/dependabot-options-reference
+version: 2
+updates:
+  - package-ecosystem: "pip"   # pyproject.toml の dependencies
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      timezone: "Asia/Tokyo"
+    open-pull-requests-limit: 5
+    groups:
+      python:
+        patterns: ["*"]
+  - package-ecosystem: "github-actions"   # .github/workflows の uses:
+    directory: "/"
+    schedule:
+      interval: "weekly"
+      timezone: "Asia/Tokyo"
+    groups:
+      actions:
+        patterns: ["*"]

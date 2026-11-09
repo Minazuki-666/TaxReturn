@@ -401,6 +401,15 @@ def file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+# 証憑として取り込めるファイルの種類。実行ファイルなどを取り込むと「証憑を開く」で実行されてしまうため絞る
+EVIDENCE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif",
+                               ".tif", ".tiff", ".bmp", ".pdf"})
+
+
+def is_evidence_suffix(path: Path | str) -> bool:
+    return Path(path).suffix.lower() in EVIDENCE_SUFFIXES
+
+
 _UNSAFE = re.compile(r'[\\/:*?"<>|\s]+')
 
 
@@ -685,7 +694,26 @@ class Ledger:
         return Evidence(**dict(row)) if row else None
 
     def evidence_path(self, ev: Evidence) -> Path:
-        return self.data_dir / ev.stored_path
+        """証憑ファイルの場所。データフォルダの evidence の外を指していたら LedgerError。"""
+        path = self._safe_evidence_path(ev.stored_path)
+        if path is None:
+            raise LedgerError(
+                f"証憑の保存場所が正しくありません（{ev.stored_path}）。"
+                "データが壊れているか、書き換えられている可能性があります。")
+        return path
+
+    def _safe_evidence_path(self, stored_path: str) -> Path | None:
+        """stored_path が evidence フォルダの中を指すときだけその場所を返す（../ や絶対パスは None）。
+
+        帳簿データベースは他人のバックアップを開くこともあるので、記録されたパスをそのまま信用しない。
+        """
+        root = (self.data_dir / self.EVIDENCE_DIR).resolve()
+        path = self.data_dir / stored_path
+        try:
+            resolved = path.resolve()
+        except (OSError, RuntimeError):
+            return None
+        return path if root in resolved.parents else None
 
     def attach_evidence(self, tx_id: int, file: Path | str, *, replace: bool = False) -> Evidence:
         """取引に証憑を紐づける。すでにある場合は replace=True のときだけ差し替える。"""
@@ -720,6 +748,10 @@ class Ledger:
         """ファイルが存在し、まだどの取引にも紐づいていないことを確かめてハッシュを返す。"""
         if not src.is_file():
             raise LedgerError(f"ファイルが見つかりません: {src}")
+        if not is_evidence_suffix(src):
+            raise LedgerError(
+                f"この種類のファイル（{src.suffix or '拡張子なし'}）は証憑にできません。"
+                "写真（JPEG・PNG・HEIC など）か PDF にしてください。")
         digest = file_sha256(src)
         dup = self.find_evidence_by_hash(digest)
         if dup is not None:
@@ -770,7 +802,9 @@ class Ledger:
         ev = tx.evidence
         if ev is None:
             return
-        old = self.evidence_path(ev)
+        old = self._safe_evidence_path(ev.stored_path)
+        if old is None:  # evidence の外を指す記録は動かさない（よそのファイルを動かさないため）
+            return
         rel = self._evidence_relpath(tx, old.suffix, current=ev.stored_path)
         if rel.as_posix() == ev.stored_path or not old.exists():
             return
@@ -802,8 +836,8 @@ class Ledger:
         if ev is None:
             return
         self.conn.execute("DELETE FROM evidences WHERE id = ?", (ev.id,))
-        src = self.evidence_path(ev)
-        if src.exists():
+        src = self._safe_evidence_path(ev.stored_path)
+        if src is not None and src.exists():
             removed = self.data_dir / self.EVIDENCE_DIR / self.REMOVED_DIR
             removed.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now().strftime("%Y%m%d%H%M%S")
