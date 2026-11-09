@@ -5,9 +5,11 @@
 
 from __future__ import annotations
 
+import threading
+from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QDate, Qt, Signal
+from PySide6.QtCore import QDate, QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDateEdit,
@@ -25,6 +27,7 @@ from PySide6.QtWidgets import (
 
 from taxreturn.core.accounts import Category, Kind
 from taxreturn.core.depreciation import SMALL_ASSET_LIMIT
+from taxreturn.core import receipt_reader
 from taxreturn.core.ledger import (
     Ledger,
     LedgerError,
@@ -148,14 +151,31 @@ class LineRow(QWidget):
         )
 
 
+class _ReadSignals(QObject):
+    """別スレッドの読み取り結果を画面のスレッドに届ける。"""
+
+    done = Signal(object)
+    failed = Signal(str)
+
+
+ReaderFactory = Callable[[], "receipt_reader.ReceiptReader | None"]
+
+
 class TransactionDialog(QDialog):
     """取引1件を入力する。保存を押すとその場で帳簿に保存し、失敗したら閉じずにエラーを出す。"""
 
     def __init__(self, ledger: Ledger, tx: Transaction | None = None, parent: QWidget | None = None,
-                 default_year: int | None = None):
+                 default_year: int | None = None, reader_factory: ReaderFactory | None = None):
         super().__init__(parent)
         self.ledger = ledger
         self.tx = tx
+        # 証憑の読み取りの仕組み（テストでは差し替える）
+        self.reader_factory = reader_factory or (lambda: receipt_reader.default_reader(ledger.data_dir))
+        # 親を持たせない：読み取り中にダイアログを閉じても、別スレッドからの通知先が消えないように
+        self._read_signals = _ReadSignals()
+        self._read_signals.done.connect(self._on_read_done)
+        self._read_signals.failed.connect(self._on_read_failed)
+        self.reading = False
         self.saved_id: int | None = None
         self.rows: list[LineRow] = []
         # 証憑の変更内容: None=変更なし / Path=新しいファイル / "remove"=外す
@@ -239,7 +259,14 @@ class TransactionDialog(QDialog):
         self.drop_zone.file_dropped.connect(self.set_evidence_file)
         self.remove_evidence_btn = button("外す", "ghost")
         self.remove_evidence_btn.clicked.connect(self._remove_evidence)
+        self.read_button = button("✨ 読み取って入力", "primary",
+                                  tooltip="証憑の写真・PDF から取引日・取引先・金額・明細を読み取り、下書きとして入れます")
+        self.read_button.clicked.connect(self.read_evidence)
+        self.drop_zone.trailing.addWidget(self.read_button)
         self.drop_zone.trailing.addWidget(self.remove_evidence_btn)
+        self.read_status = label("", "statusChip")
+        self.read_status.setWordWrap(True)
+        self.read_status.setVisible(False)
 
         # ---- ヘッダーとフッター
         title = label("取引を編集" if tx else "取引を追加", "pageTitle")
@@ -260,6 +287,10 @@ class TransactionDialog(QDialog):
         layout.addWidget(title)
         layout.addWidget(sub)
         layout.addSpacing(14)
+        # 証憑を先に入れて「読み取って入力」できるよう、いちばん上に置く
+        layout.addLayout(_field("証憑（レシート・領収書）", self.drop_zone))
+        layout.addWidget(self.read_status)
+        layout.addSpacing(12)
         layout.addLayout(top)
         layout.addSpacing(18)
         layout.addLayout(lines_head)
@@ -270,8 +301,6 @@ class TransactionDialog(QDialog):
         layout.addWidget(self.asset_hint)
         layout.addSpacing(10)
         layout.addLayout(_field("メモ", self.memo_edit))
-        layout.addSpacing(10)
-        layout.addLayout(_field("証憑（レシート・領収書）", self.drop_zone))
         layout.addSpacing(18)
         layout.addLayout(footer)
 
@@ -418,6 +447,92 @@ class TransactionDialog(QDialog):
             change is None and self.tx is not None and self.tx.evidence is not None
         )
         self.remove_evidence_btn.setVisible(has)
+        self.read_button.setVisible(has)
+        self.read_button.setEnabled(has and not self.reading)
+
+    def evidence_file(self) -> Path | None:
+        """いま付いている証憑ファイル（新しく選んだもの、なければ保存済みのもの）。"""
+        change = self._evidence_change
+        if isinstance(change, Path):
+            return change
+        if change is None and self.tx is not None and self.tx.evidence is not None:
+            return self.ledger.evidence_path(self.tx.evidence)
+        return None
+
+    # ------------------------------------------------------------ 読み取り
+    def _show_read_status(self, text: str, tone: str | None) -> None:
+        self.read_status.setText(text)
+        self.read_status.setProperty("tone", tone or "")
+        repolish(self.read_status)
+        self.read_status.setVisible(bool(text))
+
+    def read_evidence(self) -> None:
+        """証憑を別スレッドで読み取り、終わったら下書きとして入力欄に入れる。"""
+        path = self.evidence_file()
+        if path is None or self.reading:
+            return
+        try:
+            reader = self.reader_factory()
+        except Exception as e:  # noqa: BLE001  設定の読み込み失敗なども画面に出す
+            self._show_read_status(f"読み取りの準備に失敗しました：{e}", "warn")
+            return
+        if reader is None:
+            self._show_read_status(
+                "読み取りには Anthropic の API キーが必要です。左下の「設定」から登録してください。", "warn")
+            return
+        accounts = self.ledger.accounts(include_auto=False)
+        self.reading = True
+        self.read_button.setEnabled(False)
+        self.read_button.setText("読み取り中…")
+        self._show_read_status("証憑を読み取っています（数秒〜数十秒かかります）", None)
+        signals = self._read_signals
+
+        def work() -> None:
+            try:
+                signals.done.emit(reader.read(path, accounts))
+            except receipt_reader.ReadError as e:
+                signals.failed.emit(str(e))
+            except Exception as e:  # noqa: BLE001  想定外の失敗も画面に出して入力を続けられるようにする
+                signals.failed.emit(f"読み取りに失敗しました（{type(e).__name__}: {e}）")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_reading(self) -> None:
+        self.reading = False
+        self.read_button.setText("✨ 読み取って入力")
+        self._update_evidence()
+
+    def _on_read_failed(self, message: str) -> None:
+        self._finish_reading()
+        self._show_read_status(message, "warn")
+
+    def _on_read_done(self, draft: receipt_reader.ReceiptDraft) -> None:
+        self._finish_reading()
+        self.apply_draft(draft)
+        notes = "・".join(draft.notes)
+        text = "読み取った内容を入れました。保存する前に確認してください。"
+        self._show_read_status(text + (f"　⚠️ {notes}" if notes else ""), "warn" if notes else "ok")
+
+    def apply_draft(self, draft: receipt_reader.ReceiptDraft) -> None:
+        """読み取り結果を入力欄に入れる（保存はしない）。"""
+        if draft.tx_date is not None:
+            d = draft.tx_date
+            self.date_edit.setDate(QDate(d.year, d.month, d.day))
+        self.kind_segment.set_value(draft.kind)
+        if draft.counterparty:
+            self.counterparty_edit.setText(draft.counterparty)
+        while len(self.rows) > 1:
+            self.remove_line(self.rows[-1])
+        self.total_spin.setValue(draft.total)
+        items = draft.items or [receipt_reader.ItemDraft(self.rows[0].account_combo.currentData(), "", draft.total)]
+        for i, item in enumerate(items):
+            row = self.rows[0] if i == 0 else self.add_line()
+            row.select_account(item.account_id)
+            row.description_edit.setText(item.description)
+            row.amount_spin.setValue(item.amount)
+        if len(self.rows) == 1:
+            self._sync_single_amount()
+        self._refresh_status()
 
     def _pick_evidence(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "証憑ファイルを選択", "", EVIDENCE_FILTER)
