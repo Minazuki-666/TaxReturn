@@ -34,7 +34,7 @@ from pathlib import Path
 from taxreturn.core import depreciation as dep
 from taxreturn.core.accounts import DEFAULT_ACCOUNTS, Category, Kind
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 _SCHEMA_V1 = """
 CREATE TABLE accounts (
@@ -150,6 +150,28 @@ CREATE TABLE fixed_assets (
 );
 CREATE INDEX idx_assets_tx ON fixed_assets(transaction_id);
 """
+
+
+# v4: 年ごとに手で入れる値（棚卸高・専従者控除）
+_MIGRATE_V3_TO_V4 = """
+CREATE TABLE year_settings (
+    year                INTEGER PRIMARY KEY,
+    opening_inventory   INTEGER NOT NULL DEFAULT 0 CHECK (opening_inventory >= 0),  -- 期首商品棚卸高
+    closing_inventory   INTEGER NOT NULL DEFAULT 0 CHECK (closing_inventory >= 0),  -- 期末商品棚卸高
+    family_deduction    INTEGER NOT NULL DEFAULT 0 CHECK (family_deduction >= 0),   -- 専従者控除
+    updated_at          TEXT    NOT NULL
+);
+"""
+
+
+@dataclass
+class YearSettings:
+    """年ごとに手で入れる値。"""
+
+    year: int
+    opening_inventory: int = 0
+    closing_inventory: int = 0
+    family_deduction: int = 0
 
 
 class LedgerError(Exception):
@@ -391,6 +413,8 @@ class Ledger:
             self.conn.executescript("BEGIN;" + _MIGRATE_V1_TO_V2 + "PRAGMA user_version = 2; COMMIT;")
         if version < 3:
             self.conn.executescript("BEGIN;" + _MIGRATE_V2_TO_V3 + "PRAGMA user_version = 3; COMMIT;")
+        if version < 4:
+            self.conn.executescript("BEGIN;" + _MIGRATE_V3_TO_V4 + "PRAGMA user_version = 4; COMMIT;")
 
     # ---------------------------------------------------------------- accounts
     def accounts(self, kind: Kind | None = None, *, include_auto: bool = True) -> list[Account]:
@@ -690,6 +714,32 @@ class Ledger:
             removed.mkdir(parents=True, exist_ok=True)
             stamp = datetime.now().strftime("%Y%m%d%H%M%S")
             shutil.move(str(src), removed / f"{stamp}-{src.name}")
+
+    # ---------------------------------------------------------- year settings
+    def year_settings(self, year: int) -> YearSettings:
+        """年ごとの入力値。未入力なら、期首棚卸高に前年の期末棚卸高を入れて返す。"""
+        row = self.conn.execute("SELECT * FROM year_settings WHERE year = ?", (year,)).fetchone()
+        if row is not None:
+            return YearSettings(row["year"], row["opening_inventory"], row["closing_inventory"],
+                                row["family_deduction"])
+        prev = self.conn.execute(
+            "SELECT closing_inventory FROM year_settings WHERE year = ?", (year - 1,)
+        ).fetchone()
+        return YearSettings(year, opening_inventory=prev[0] if prev else 0)
+
+    def save_year_settings(self, s: YearSettings) -> None:
+        for name in ("opening_inventory", "closing_inventory", "family_deduction"):
+            if getattr(s, name) < 0:
+                raise LedgerError("金額は0円以上で入力してください。")
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO year_settings (year, opening_inventory, closing_inventory,"
+                " family_deduction, updated_at) VALUES (?, ?, ?, ?, ?)"
+                " ON CONFLICT(year) DO UPDATE SET opening_inventory = excluded.opening_inventory,"
+                " closing_inventory = excluded.closing_inventory,"
+                " family_deduction = excluded.family_deduction, updated_at = excluded.updated_at",
+                (s.year, s.opening_inventory, s.closing_inventory, s.family_deduction, _now()),
+            )
 
     # ---------------------------------------------------------------- assets
     def assets(self, year: int | None = None) -> list[FixedAsset]:
