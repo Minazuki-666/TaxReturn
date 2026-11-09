@@ -94,7 +94,7 @@ def test_evidence_is_copied_and_linked(ledger, receipt):
     stored = ledger.evidence_path(ev)
     assert stored.read_bytes() == b"receipt-1"
     assert stored.parent.name == "2026"
-    assert stored.name.startswith("20260315_取引先なし_1100_")
+    assert stored.name == "2026-03-15_取引先なし_1100円_消耗品費.jpg"
 
 
 def test_same_file_cannot_link_to_two_transactions(ledger, receipt):
@@ -193,7 +193,7 @@ def test_multi_item_receipt_is_one_transaction(ledger, receipt):
     assert [ln.description for ln in tx.lines] == ["プロテインシェイカー", "ワイヤレスイヤホン"]
     assert tx.booked_amount == 840 + 3793
     assert tx.description == "プロテインシェイカー ／ ワイヤレスイヤホン"
-    assert ledger.evidence_path(tx.evidence).name.startswith("20261013_Amazon_8427_")
+    assert ledger.evidence_path(tx.evidence).name == "2026-10-13_Amazon_8427円_消耗品費.pdf"
 
 
 def test_line_sum_must_match_total(ledger):
@@ -222,14 +222,14 @@ def test_update_replaces_lines_and_renames_evidence(ledger, receipt):
     tx = ledger.transaction(tx_id)
     assert [ln.amount for ln in tx.lines] == [500, 700]
     path = ledger.evidence_path(tx.evidence)
-    assert path.exists() and path.name.startswith("20260401_Amazon_1200_")
+    assert path.exists() and path.name == "2026-04-01_Amazon_1200円_消耗品費.jpg"
     assert len(list(path.parent.iterdir())) == 1
 
 
 def test_unsafe_characters_removed_from_filename(ledger, receipt):
     tx_id = ledger.add_transaction(draft(ledger, counterparty='A/B: "C" 店'), evidence_file=receipt())
     name = ledger.evidence_path(ledger.transaction(tx_id).evidence).name
-    assert name.startswith("20260315_ABC店_1100_")
+    assert name == "2026-03-15_ABC店_1100円_消耗品費.jpg"
 
 
 def test_migrates_v1_database(tmp_path):
@@ -268,3 +268,51 @@ def test_migrates_v1_database(tmp_path):
     assert lg.conn.execute("PRAGMA user_version").fetchone()[0] == 5
     assert "固定資産の購入" in [a.name for a in lg.accounts()]
     lg.close()
+
+
+
+# ------------------------------------------------------------------ 証憑の保存名
+def test_evidence_filename_rules():
+    from taxreturn.core.ledger import evidence_filename
+
+    d = date(2026, 10, 13)
+    assert evidence_filename(d, "Amazon", 8427, [("消耗品費", 840), ("新聞図書費", 7587)], ".PDF") \
+        == "2026-10-13_Amazon_8427円_新聞図書費ほか.pdf"
+    assert evidence_filename(d, "", 500, [("雑費", 500)], ".jpg") == "2026-10-13_取引先なし_500円_雑費.jpg"
+    assert evidence_filename(d, "セブン イレブン/札幌", 300, [("消耗品費", 300), ("消耗品費", 0)], ".png", 2) \
+        == "2026-10-13_セブンイレブン札幌_300円_消耗品費_2.png"
+
+
+def test_evidence_renamed_on_edit_and_numbered_on_clash(ledger, receipt):
+    books, supplies = acc(ledger, "books").id, acc(ledger, "supplies").id
+    d = TransactionDraft.single(date(2026, 5, 1), Kind.EXPENSE, books, 1200, counterparty="紀伊國屋書店")
+    a = ledger.add_transaction(d, evidence_file=receipt("a.jpg", b"a"))
+    b = ledger.add_transaction(d, evidence_file=receipt("b.jpg", b"b"))
+    name = lambda i: ledger.evidence_path(ledger.transaction(i).evidence).name
+    assert name(a) == "2026-05-01_紀伊國屋書店_1200円_新聞図書費.jpg"
+    assert name(b) == "2026-05-01_紀伊國屋書店_1200円_新聞図書費_2.jpg"  # 同じ日・同じ店・同じ金額
+    ledger.update_transaction(b, TransactionDraft.single(date(2026, 5, 2), Kind.EXPENSE, supplies, 1200,
+                                                         counterparty="紀伊國屋書店"))
+    assert name(b) == "2026-05-02_紀伊國屋書店_1200円_消耗品費.jpg"  # 科目・日付を変えると名前も変わる
+    assert ledger.evidence_path(ledger.transaction(b).evidence).exists()
+    ledger.update_transaction(a, TransactionDraft.single(date(2026, 5, 1), Kind.EXPENSE, books, 1200,
+                                                         counterparty="紀伊國屋書店", memo="メモだけ変更"))
+    assert name(a) == "2026-05-01_紀伊國屋書店_1200円_新聞図書費.jpg"  # 自分自身とは衝突しない
+
+
+def test_rename_all_evidence_fixes_old_names(ledger, receipt):
+    books = acc(ledger, "books").id
+    tx_id = ledger.add_transaction(
+        TransactionDraft.single(date(2026, 6, 1), Kind.EXPENSE, books, 3000, counterparty="丸善"),
+        evidence_file=receipt("old.pdf"))
+    ev = ledger.transaction(tx_id).evidence
+    old_rel = "evidence/2026/20260601_丸善_3000_1a2b3c4d.pdf"  # 以前の命名規則
+    (ledger.data_dir / old_rel).parent.mkdir(parents=True, exist_ok=True)
+    ledger.evidence_path(ev).rename(ledger.data_dir / old_rel)
+    with ledger.conn:
+        ledger.conn.execute("UPDATE evidences SET stored_path = ? WHERE id = ?", (old_rel, ev.id))
+    assert ledger.rename_all_evidence() == 1
+    ev = ledger.transaction(tx_id).evidence
+    assert ev.stored_path == "evidence/2026/2026-06-01_丸善_3000円_新聞図書費.pdf"
+    assert ledger.evidence_path(ev).exists() and not (ledger.data_dir / old_rel).exists()
+    assert ledger.rename_all_evidence() == 0  # 2回目は何もしない

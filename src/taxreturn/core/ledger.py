@@ -404,10 +404,21 @@ def file_sha256(path: Path) -> str:
 _UNSAFE = re.compile(r'[\\/:*?"<>|\s]+')
 
 
-def evidence_filename(tx_date: date, counterparty: str, total: int, digest: str, suffix: str) -> str:
-    """証憑の保存名。日付・取引先・金額で探せるようにする（例: 20261013_Amazon_8427_1a2b3c4d.pdf）。"""
+def evidence_filename(tx_date: date, counterparty: str, total: int, accounts: list[tuple[str, int]],
+                      suffix: str, number: int = 1) -> str:
+    """証憑の保存名。日付・取引先・金額・科目がひと目でわかるようにする。
+
+    例: 2026-10-13_Amazon_8427円_新聞図書費ほか.pdf
+    accounts は (科目名, 金額) の一覧。金額がいちばん大きい科目を名前に入れ、ほかにもあれば「ほか」を付ける。
+    同じ名前のファイルがあるときは number で _2, _3 … を付ける。
+    電子取引のデータ保存で求められる「日付・金額・取引先で探せること」も満たす。
+    """
     name = _UNSAFE.sub("", counterparty)[:30] or "取引先なし"
-    return f"{tx_date:%Y%m%d}_{name}_{total}_{digest[:8]}{suffix.lower()}"
+    names = list(dict.fromkeys(n for n, _ in sorted(accounts, key=lambda a: -a[1])))
+    account = _UNSAFE.sub("", names[0])[:20] + ("ほか" if len(names) > 1 else "") if names else ""
+    parts = [f"{tx_date:%Y-%m-%d}", name, f"{total}円"] + ([account] if account else [])
+    tail = f"_{number}" if number > 1 else ""
+    return "_".join(parts) + tail + suffix.lower()
 
 
 def _now() -> str:
@@ -720,16 +731,29 @@ class Ledger:
             )
         return digest
 
-    def _evidence_relpath(self, tx: Transaction | TransactionDraft, digest: str, suffix: str) -> Path:
-        total = tx.total if isinstance(tx, Transaction) else tx.resolved_total()
-        return Path(self.EVIDENCE_DIR) / str(tx.tx_date.year) / evidence_filename(
-            tx.tx_date, tx.counterparty.strip(), total, digest, suffix
-        )
+    def _evidence_relpath(self, tx: Transaction | TransactionDraft, suffix: str,
+                          current: str | None = None) -> Path:
+        """証憑の保存先。同じ名前の別のファイルがあれば _2, _3 … を付ける（current は今の自分の場所）。"""
+        if isinstance(tx, Transaction):
+            total = tx.total
+            accounts = [(ln.account.name, ln.amount) for ln in tx.lines]
+        else:
+            total = tx.resolved_total()
+            accounts = [(self.account(ln.account_id).name, ln.amount) for ln in tx.lines]
+        folder = Path(self.EVIDENCE_DIR) / str(tx.tx_date.year)
+        number = 1
+        while True:
+            rel = folder / evidence_filename(tx.tx_date, tx.counterparty.strip(), total, accounts, suffix, number)
+            taken = self.conn.execute(
+                "SELECT 1 FROM evidences WHERE lower(stored_path) = lower(?)", (rel.as_posix(),)).fetchone()
+            if rel.as_posix() == current or not (taken or (self.data_dir / rel).exists()):
+                return rel
+            number += 1
 
     def _insert_evidence(self, tx_id: int, tx: Transaction | TransactionDraft, src: Path) -> Path:
         """証憑をコピーして DB に登録する。呼び出し側の DB トランザクション内で使う。"""
         digest = self._check_new_file(src)
-        rel = self._evidence_relpath(tx, digest, src.suffix)
+        rel = self._evidence_relpath(tx, src.suffix)
         dest = self.data_dir / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dest)
@@ -747,7 +771,7 @@ class Ledger:
         if ev is None:
             return
         old = self.evidence_path(ev)
-        rel = self._evidence_relpath(tx, ev.sha256, old.suffix)
+        rel = self._evidence_relpath(tx, old.suffix, current=ev.stored_path)
         if rel.as_posix() == ev.stored_path or not old.exists():
             return
         new = self.data_dir / rel
@@ -761,6 +785,17 @@ class Ledger:
         except Exception:
             shutil.move(str(new), old)
             raise
+
+    def rename_all_evidence(self) -> int:
+        """すべての証憑の保存名を今の命名規則に合わせる（古い形式の名前を直す）。直した数を返す。"""
+        ids = [r[0] for r in self.conn.execute("SELECT transaction_id FROM evidences ORDER BY id")]
+        changed = 0
+        for tx_id in ids:
+            before = self.evidence_for(tx_id)
+            self._rename_evidence(tx_id)
+            after = self.evidence_for(tx_id)
+            changed += before is not None and after is not None and before.stored_path != after.stored_path
+        return changed
 
     def _detach_evidence(self, tx_id: int) -> None:
         ev = self.evidence_for(tx_id)

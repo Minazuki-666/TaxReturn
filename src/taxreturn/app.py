@@ -45,6 +45,10 @@ def main(argv: list[str] | None = None) -> int:
         QMessageBox.critical(None, "起動できません", str(e))
         return 1
     theme.apply(app, theme.dark_for(load_config(ledger.data_dir).get("theme"), app))
+    try:
+        ledger.rename_all_evidence()  # 古い形式の証憑の名前を、日付_取引先_金額_科目 の形に直す
+    except (OSError, LedgerError):
+        pass  # 名前を直せなくても帳簿は使える
 
     window = MainWindow(ledger)
     window.show()
