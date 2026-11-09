@@ -71,10 +71,36 @@ class ReceiptDraft:
     total: int
     items: list[ItemDraft]
     notes: list[str] = field(default_factory=list)  # 読み取りで不確かな点など
+    salary: bool = False  # 給与の源泉徴収票・給与明細らしい（帳簿ではなく源泉徴収票として入れるもの）
+
+
+@dataclass
+class SlipDraft:
+    """給与所得の源泉徴収票の読み取り結果（下書き）。"""
+
+    year: int | None  # 年分（令和8年分なら 2026）
+    payer: str  # 支払者の氏名又は名称
+    payer_ref: str  # 支払者の法人番号又は所在地
+    payment: int  # 支払金額
+    withholding: int  # 源泉徴収税額
+    social_insurance: int  # 社会保険料等の金額
+    notes: list[str] = field(default_factory=list)
 
 
 class ReceiptReader(Protocol):
     def read(self, path: Path, accounts: list[Account]) -> ReceiptDraft: ...
+
+    def read_slip(self, path: Path) -> SlipDraft: ...
+
+
+@dataclass(frozen=True)
+class Task:
+    """AI への依頼1種類：指示・ファイルに添える文・出力の JSON スキーマ。"""
+
+    name: str
+    system: str
+    text: str
+    schema: dict
 
 
 # ------------------------------------------------------------------ 設定
@@ -362,6 +388,8 @@ SYSTEM_PROMPT = """\
   - 10万円以上の備品（パソコンなど）は「固定資産の購入」。
   - 研究者の場合の目安：書籍・論文の購入は「新聞図書費」、学会の参加費・年会費は「学会・研修費」、授業料は「授業料」、
     研究奨励費の支払通知は「研究奨励費」。
+- salary: 給与所得の源泉徴収票や給与明細（TA・RA・アルバイトなどの給与）なら true、それ以外は false。
+  給与は帳簿ではなく源泉徴収票として別に入力するため。true でもほかの項目はできるだけ埋める。
 - notes: 読み取りに自信がない点、合計を合わせるために調整した点があれば日本語で短く。なければ空の配列。
 - 写っていない情報を推測で埋めないこと。"""
 
@@ -387,9 +415,10 @@ def output_schema(account_names: list[str]) -> dict:
                     "additionalProperties": False,
                 },
             },
+            "salary": {"type": "boolean"},
             "notes": {"type": "array", "items": {"type": "string"}},
         },
-        "required": ["kind", "date", "counterparty", "total", "items", "notes"],
+        "required": ["kind", "date", "counterparty", "total", "items", "salary", "notes"],
         "additionalProperties": False,
     }
 
@@ -458,7 +487,8 @@ def to_draft(data: dict, accounts: list[Account]) -> ReceiptDraft:
             tx_date = date.fromisoformat(raw_date)
         except ValueError:
             notes.append(f"日付「{raw_date}」を読み取れませんでした。")
-    return ReceiptDraft(kind, tx_date, str(data.get("counterparty", "")).strip(), total, items, notes)
+    return ReceiptDraft(kind, tx_date, str(data.get("counterparty", "")).strip(), total, items, notes,
+                        salary=data.get("salary") is True)
 
 
 def _account_prompt(accounts: list[Account]) -> tuple[list[str], str]:
@@ -468,6 +498,74 @@ def _account_prompt(accounts: list[Account]) -> tuple[list[str], str]:
 
 
 USER_TEXT = "科目一覧:\n{accounts}\n\nこの証憑を読み取ってください。"
+
+
+def receipt_task(accounts: list[Account]) -> Task:
+    names, account_list = _account_prompt(accounts)
+    return Task("receipt", SYSTEM_PROMPT, USER_TEXT.format(accounts=account_list), output_schema(names))
+
+
+# ------------------------------------------------------------------ 源泉徴収票
+SLIP_PROMPT = """\
+あなたは日本の確定申告の準備を手伝います。
+渡された「給与所得の源泉徴収票」の画像または PDF を読み、次の欄の値をそのまま写してください。
+
+- year: 何年分の源泉徴収票か（西暦の整数。「令和8年分」なら 2026）。読めなければ 0。
+- payer: 「支払者」欄の「氏名又は名称」（例：国立大学法人北海道大学）。
+- payer_ref: 支払者の「個人番号又は法人番号」欄の法人番号（13桁の数字）。法人番号が書かれていなければ、
+  支払者の「住所（居所）又は所在地」。どちらもなければ空文字。個人番号（12桁）は写さないこと。
+- payment: 「支払金額」（円、整数）。
+- withholding: 「源泉徴収税額」（円、整数）。空欄なら 0。
+- social_insurance: 「社会保険料等の金額」（円、整数）。空欄なら 0。
+- notes: 読み取りに自信がない点、源泉徴収票ではなさそうな場合などを日本語で短く。なければ空の配列。
+- 金額欄は「内」書きの小さな数字ではなく、欄の主な金額を読むこと。
+- 写っていない情報を推測で埋めないこと。"""
+
+SLIP_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "year": {"type": "integer"},
+        "payer": {"type": "string"},
+        "payer_ref": {"type": "string"},
+        "payment": {"type": "integer"},
+        "withholding": {"type": "integer"},
+        "social_insurance": {"type": "integer"},
+        "notes": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["year", "payer", "payer_ref", "payment", "withholding", "social_insurance", "notes"],
+    "additionalProperties": False,
+}
+
+SLIP_TASK = Task("salary_slip", SLIP_PROMPT, "この源泉徴収票を読み取ってください。", SLIP_SCHEMA)
+
+
+def to_slip_draft(data: dict) -> SlipDraft:
+    """モデルの出力（JSON）を源泉徴収票の下書きにする。"""
+    notes = [str(n) for n in data.get("notes") or [] if str(n).strip()]
+
+    def money(key: str) -> int:
+        try:
+            return max(int(data.get(key) or 0), 0)
+        except (TypeError, ValueError):
+            notes.append(f"{key} を数値として読み取れませんでした。")
+            return 0
+
+    try:
+        year = int(data.get("year") or 0)
+    except (TypeError, ValueError):
+        year = 0
+    ref = str(data.get("payer_ref") or "").strip()
+    digits = ref.replace("-", "").replace(" ", "")
+    if digits.isdigit() and len(digits) == 12:  # 個人番号は保存しない
+        notes.append("支払者の番号が12桁（個人番号）だったため入れていません。所在地を入力してください。")
+        ref = ""
+    d = SlipDraft(year if 1989 <= year <= 2100 else None, str(data.get("payer") or "").strip(), ref,
+                  money("payment"), money("withholding"), money("social_insurance"), notes)
+    if not d.payment:
+        d.notes.append("支払金額を読み取れませんでした。")
+    if d.withholding > d.payment or d.social_insurance > d.payment:
+        d.notes.append("源泉徴収税額か社会保険料等の金額が支払金額より大きくなっています。確認してください。")
+    return d
 
 
 # ------------------------------------------------------------------ Claude API
@@ -492,23 +590,37 @@ class ClaudeReceiptReader:
         return out
 
     def read(self, path: Path, accounts: list[Account]) -> ReceiptDraft:
+        data, note = self.ask(path, receipt_task(accounts))
+        draft = to_draft(data, accounts)
+        if note:
+            draft.notes.append(note)
+        return draft
+
+    def read_slip(self, path: Path) -> SlipDraft:
+        data, note = self.ask(path, SLIP_TASK)
+        draft = to_slip_draft(data)
+        if note:
+            draft.notes.append(note)
+        return draft
+
+    def ask(self, path: Path, task: Task) -> tuple[dict, str | None]:
+        """ファイルと依頼を送り、(出力の JSON, 利用者への注記) を返す。"""
         import anthropic
 
         model, note = resolve_model("anthropic", self.model, self._list_models)
         self.used_model = model
-        names, account_list = _account_prompt(accounts)
         request = dict(
             model=model,
             max_tokens=16000,
-            system=SYSTEM_PROMPT,
+            system=task.system,
             messages=[{
                 "role": "user",
                 "content": [
                     content_block(path),
-                    {"type": "text", "text": USER_TEXT.format(accounts=account_list)},
+                    {"type": "text", "text": task.text},
                 ],
             }],
-            output_config={"format": {"type": "json_schema", "schema": output_schema(names)}},
+            output_config={"format": {"type": "json_schema", "schema": task.schema}},
         )
         try:
             if model in FALLBACK_MODELS or latest_family(self.model) in ("sonnet", "opus"):
@@ -541,10 +653,9 @@ class ClaudeReceiptReader:
             data = json.loads(text)
         except ValueError as e:
             raise ReadError("読み取り結果を解釈できませんでした。もう一度試してください。") from e
-        draft = to_draft(data, accounts)
-        if note:
-            draft.notes.append(note)
-        return draft
+        if not isinstance(data, dict):
+            raise ReadError("読み取り結果を解釈できませんでした。もう一度試してください。")
+        return data, note
 
 
 # ------------------------------------------------------------------ OpenAI 互換 API
@@ -620,20 +731,36 @@ class OpenAICompatibleReader:
         return [(m["id"].removeprefix("models/"), float(m.get("created") or 0)) for m in data.get("data", [])]
 
     def request_body(self, path: Path, accounts: list[Account], model: str | None = None) -> dict:
-        names, account_list = _account_prompt(accounts)
+        return self.task_body(path, receipt_task(accounts), model)
+
+    def task_body(self, path: Path, task: Task, model: str | None = None) -> dict:
         content = [{"type": "image_url", "image_url": {"url": u}} for u in image_urls(path)]
-        content.append({"type": "text", "text": USER_TEXT.format(accounts=account_list)})
+        content.append({"type": "text", "text": task.text})
         return {
             "model": model or self.model,
-            "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": content}],
+            "messages": [{"role": "system", "content": task.system}, {"role": "user", "content": content}],
             "response_format": {"type": "json_schema", "json_schema": {
-                "name": "receipt", "strict": True, "schema": output_schema(names)}},
+                "name": task.name, "strict": True, "schema": task.schema}},
         }
 
     def read(self, path: Path, accounts: list[Account]) -> ReceiptDraft:
+        data, note = self.ask(path, receipt_task(accounts))
+        draft = to_draft(data, accounts)
+        if note:
+            draft.notes.append(note)
+        return draft
+
+    def read_slip(self, path: Path) -> SlipDraft:
+        data, note = self.ask(path, SLIP_TASK)
+        draft = to_slip_draft(data)
+        if note:
+            draft.notes.append(note)
+        return draft
+
+    def ask(self, path: Path, task: Task) -> tuple[dict, str | None]:
         model, note = resolve_model(self.pid, self.model, self.models_fetcher, cache_key=self.base_url)
         self.used_model = model
-        body = self.request_body(path, accounts, model)
+        body = self.task_body(path, task, model)
         headers = self._headers()
         try:
             status, payload = self.transport(f"{self.base_url}/chat/completions", headers, body)
@@ -676,15 +803,13 @@ class OpenAICompatibleReader:
             data = json.loads(text)
         except ValueError as e:
             raise ReadError("読み取り結果を解釈できませんでした。もう一度試してください。") from e
-        draft = to_draft(data, accounts)
-        if note:
-            draft.notes.append(note)
-        return draft
+        if not isinstance(data, dict):
+            raise ReadError("読み取り結果を解釈できませんでした。もう一度試してください。")
+        return data, note
 
 
 # ------------------------------------------------------------------ 手元のコマンド（Claude Code・Codex）
-CLI_PROMPT = (SYSTEM_PROMPT + "\n\n" + USER_TEXT +
-              "\n証憑のファイル: {files}\nファイルを読む以外の操作はしないでください。"
+CLI_SUFFIX = ("\n証憑のファイル: {files}\nファイルを読む以外の操作はしないでください。"
               "結果は指定された JSON 形式だけで返してください。")
 CLI_TIMEOUT = 300
 
@@ -748,18 +873,22 @@ class _CliReader:
                     f"{self.command} をインストーラー版（.exe）で入れ直してください。")
 
     def read(self, path: Path, accounts: list[Account]) -> ReceiptDraft:
+        return to_draft(self.ask(path, receipt_task(accounts)), accounts)
+
+    def read_slip(self, path: Path) -> SlipDraft:
+        return to_slip_draft(self.ask(path, SLIP_TASK))
+
+    def ask(self, path: Path, task: Task) -> dict:
         exe = self.executable()
         with tempfile.TemporaryDirectory(prefix="taxreturn-") as tmp:
             work = Path(tmp)
             files = self.prepare_files(Path(path), work)
-            names, account_list = _account_prompt(accounts)
-            prompt = CLI_PROMPT.format(accounts=account_list, files="、".join(f.name for f in files))
-            schema = output_schema(names)
-            args = self.args(exe, files, schema, work)
+            prompt = (task.system + "\n\n" + task.text
+                      + CLI_SUFFIX.format(files="、".join(f.name for f in files)))
+            args = self.args(exe, files, task.schema, work)
             self.check_args(args)
             code, out, err = self.runner(args, prompt, work)
-            data = self.parse(code, out, err, work)
-        return to_draft(data, accounts)
+            return self.parse(code, out, err, work)
 
     def prepare_files(self, path: Path, work: Path) -> list[Path]:
         dest = work / ("receipt" + path.suffix.lower())
@@ -919,6 +1048,12 @@ class BlockedReader:
         self.label = label
 
     def read(self, path: Path, accounts: list[Account]) -> ReceiptDraft:
+        self._refuse()
+
+    def read_slip(self, path: Path) -> SlipDraft:
+        self._refuse()
+
+    def _refuse(self):
         raise ReadError(
             f"「証憑を外部に送信しない」設定のため、{self.label} では読み取れません。"
             "手元の AI（「その他（OpenAI 互換 API）」で Ollama などの URL を指定）を使うか、"

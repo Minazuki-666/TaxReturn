@@ -505,6 +505,20 @@ class MainWindow(QMainWindow):
         dlg = TransactionDialog(self.ledger, parent=self, default_year=self.current_year())
         if dlg.exec():
             self._after_save(dlg.saved_id)
+        elif dlg.salary_requested:
+            self.open_salary_slip(dlg.date_edit.date().year(), dlg.salary_file())
+
+    def open_salary_slip(self, year: int, file=None) -> None:
+        """確定申告書の画面に移り、源泉徴収票の入力を開く（取引の画面から給与を入れようとしたとき）。"""
+        idx = self.year_combo.findData(year)
+        if idx >= 0:
+            self.year_combo.setCurrentIndex(idx)
+        self.set_page(self.PAGE_RETURN)
+        if self.return_page.year != year:  # まだ帳簿のない年分でも、その年分の源泉徴収票として入れる
+            self.return_page.refresh(year)
+        if self.return_page.add_slip(file) is not None:
+            self._reload_years(select=year)
+            self.refresh_all()
 
     def edit_selected(self) -> None:
         tx = self.selected()
@@ -513,6 +527,8 @@ class MainWindow(QMainWindow):
         dlg = TransactionDialog(self.ledger, tx, parent=self)
         if dlg.exec():
             self._after_save(dlg.saved_id)
+        elif dlg.salary_requested:
+            self.open_salary_slip(dlg.date_edit.date().year(), dlg.salary_file())
 
     def _after_save(self, tx_id: int | None) -> None:
         if tx_id is None:

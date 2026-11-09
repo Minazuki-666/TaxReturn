@@ -153,7 +153,9 @@ def test_phd_return(phd):
     by_title = {c.title: c.ok for c in r.checks}
     assert by_title == {"親の扶養控除の対象（扶養親族）": False,
                         "特定親族特別控除の対象（19〜22歳）": False, "勤労学生控除": False}
-    assert r.warnings == ["証憑が未添付の取引が 16 件あります。"]
+    assert r.warnings == [
+        "第二表の「所得の内訳」には支払者の法人番号又は所在地も書きます。源泉徴収票の編集で入力してください。",
+        "証憑が未添付の取引が 16 件あります。"]
 
 
 def test_misc_business_uses_ki_and_8(phd):

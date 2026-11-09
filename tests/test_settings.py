@@ -116,7 +116,7 @@ def test_backup_contains_db_and_evidence_but_not_keys(qtbot, ledger, tmp_path):
         assert b"sk-secret" not in b"".join(z.read(n) for n in names)
         z.extract("ledger.sqlite3", tmp_path / "restore")
     con = sqlite3.connect(tmp_path / "restore" / "ledger.sqlite3")
-    assert con.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert con.execute("PRAGMA user_version").fetchone()[0] == 6
     con.close()
     assert "前回のバックアップ" in dlg.backup_status.text()
     assert "last_backup" in rr.load_config(ledger.data_dir)
