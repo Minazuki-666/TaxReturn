@@ -2,11 +2,9 @@
 
 from __future__ import annotations
 
-import threading
-from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Qt, Signal
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
@@ -17,7 +15,6 @@ from PySide6.QtWidgets import (
     QLayout,
     QLineEdit,
     QMessageBox,
-    QScrollArea,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -27,11 +24,30 @@ from PySide6.QtWidgets import (
 from taxreturn.core import receipt_reader, tax_return
 from taxreturn.core.accounts import IncomeType
 from taxreturn.core.export import return_to_html, write_return_csv
-from taxreturn.core.ledger import Ledger, LedgerError, SalarySlip, is_evidence_suffix
-from taxreturn.ui.statement_page import _table, _yen_spin, html_to_pdf
-from taxreturn.ui.transaction_dialog import EVIDENCE_FILTER
-from taxreturn.ui.widgets import AmountLabel, Card, DropZone, Segment, button, label, repolish, yen
-ReaderFactory = Callable[[], "receipt_reader.ReceiptReader | None"]
+from taxreturn.core.ledger import Ledger, LedgerError, SalarySlip
+from taxreturn.ui.forms import (
+    FormLine,
+    amount_table,
+    ask_save_path,
+    clear_layout,
+    html_to_pdf,
+    section_card,
+    transparent_scroll,
+    yen_spin,
+)
+from taxreturn.ui.reading import (
+    EVIDENCE_FILTER,
+    READ_LABEL,
+    READING_LABEL,
+    ReaderFactory,
+    ReadJob,
+    accepts_single_file,
+    dropped_file,
+    prepare_reader,
+    show_status,
+    unsupported_file_message,
+)
+from taxreturn.ui.widgets import Card, DropZone, Segment, button, label, yen
 
 
 INCOME_TYPE_HELP = {
@@ -40,13 +56,6 @@ INCOME_TYPE_HELP = {
     IncomeType.MISC_BUSINESS: "原稿料・講演料・副業など、営利目的で継続して得ている雑所得はこちらです。",
     IncomeType.BUSINESS: "事業として行っている場合です。収支内訳書（一般用）を作って添付します。",
 }
-
-
-class _ReadSignals(QObject):
-    """別スレッドの読み取り結果を画面のスレッドに届ける。"""
-
-    done = Signal(object)
-    failed = Signal(str)
 
 
 class SalarySlipDialog(QDialog):
@@ -63,10 +72,9 @@ class SalarySlipDialog(QDialog):
         self.reader_factory = reader_factory or (lambda: receipt_reader.default_reader(ledger.data_dir))
         self.file: Path | None = None
         self.reading = False
-        # 親を持たせない：読み取り中にダイアログを閉じても、別スレッドからの通知先が消えないように
-        self._read_signals = _ReadSignals()
-        self._read_signals.done.connect(self._on_read_done)
-        self._read_signals.failed.connect(self._on_read_failed)
+        self._read_job = ReadJob()
+        self._read_job.done.connect(self._on_read_done)
+        self._read_job.failed.connect(self._on_read_failed)
         self.setWindowTitle("源泉徴収票の編集" if slip else "源泉徴収票を追加")
         self.setMinimumWidth(560)
         self.setAcceptDrops(True)
@@ -75,7 +83,7 @@ class SalarySlipDialog(QDialog):
         self.drop_zone = DropZone()
         self.drop_zone.clicked.connect(self._pick_file)
         self.drop_zone.file_dropped.connect(self.set_file)
-        self.read_button = button("✨ 読み取って入力", "primary",
+        self.read_button = button(READ_LABEL, "primary",
                                   tooltip="源泉徴収票の写真・PDF から支払者・支払金額・源泉徴収税額などを読み取ります")
         self.read_button.clicked.connect(lambda: self.read_file())
         self.drop_zone.trailing.addWidget(self.read_button)
@@ -86,10 +94,10 @@ class SalarySlipDialog(QDialog):
 
         self.payer_edit = QLineEdit(placeholderText="例：北海道大学（TA）")
         self.payer_ref_edit = QLineEdit(placeholderText="例：1234567890123（13桁）、または 札幌市北区北8条西5丁目")
-        self.payment_spin = _yen_spin()
+        self.payment_spin = yen_spin(step=1000)
         self.payment_spin.setObjectName("amount")
-        self.withholding_spin = _yen_spin()
-        self.social_spin = _yen_spin()
+        self.withholding_spin = yen_spin(step=1000)
+        self.social_spin = yen_spin(step=1000)
         self.memo_edit = QLineEdit(placeholderText="任意")
         self.error_label = label("", "statusChip")
         self.error_label.setProperty("tone", "warn")
@@ -155,10 +163,7 @@ class SalarySlipDialog(QDialog):
         self.read_button.setEnabled(self.file is not None and not self.reading)
 
     def _show_read_status(self, text: str, tone: str | None) -> None:
-        self.read_status.setText(text)
-        self.read_status.setProperty("tone", tone or "")
-        repolish(self.read_status)
-        self.read_status.setVisible(bool(text))
+        show_status(self.read_status, text, tone)
 
     def _pick_file(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "源泉徴収票のファイルを選択", "", EVIDENCE_FILTER)
@@ -166,56 +171,40 @@ class SalarySlipDialog(QDialog):
             self.set_file(Path(path))
 
     def set_file(self, path: Path) -> None:
-        if not is_evidence_suffix(path):
-            self._show_read_status(
-                f"この種類のファイル（{path.suffix or '拡張子なし'}）は読み取れません。"
-                "写真（JPEG・PNG・HEIC など）か PDF にしてください。", "warn")
+        problem = unsupported_file_message(path, "読み取れません")
+        if problem:
+            self._show_read_status(problem, "warn")
             return
         self.file = path
         self._update_file()
 
     def dragEnterEvent(self, event):  # noqa: N802 (Qt の命名)
-        urls = event.mimeData().urls()
-        if len(urls) == 1 and urls[0].isLocalFile():
+        if accepts_single_file(event):
             event.acceptProposedAction()
 
     def dropEvent(self, event):  # noqa: N802
-        self.set_file(Path(event.mimeData().urls()[0].toLocalFile()))
+        self.set_file(dropped_file(event))
         event.acceptProposedAction()
 
     def read_file(self, quiet_if_unset: bool = False) -> None:
         """源泉徴収票を別スレッドで読み取り、終わったら入力欄に入れる（保存はしない）。"""
         if self.file is None or self.reading:
             return
-        try:
-            reader = self.reader_factory()
-        except Exception as e:  # noqa: BLE001  設定の読み込み失敗なども画面に出す
-            self._show_read_status(f"読み取りの準備に失敗しました：{e}", "warn")
-            return
+        reader = prepare_reader(
+            self.reader_factory, self._show_read_status, quiet_if_unset=quiet_if_unset,
+            unset_message="読み取りには AI の設定が必要です。左下の「設定」で使う AI を登録してください。")
         if reader is None:
-            if not quiet_if_unset:
-                self._show_read_status(
-                    "読み取りには AI の設定が必要です。左下の「設定」で使う AI を登録してください。", "warn")
             return
         self.reading = True
-        self.read_button.setText("読み取り中…")
+        self.read_button.setText(READING_LABEL)
         self._update_file()
         self._show_read_status("源泉徴収票を読み取っています（数秒〜数十秒かかります）", None)
-        path, signals = self.file, self._read_signals
-
-        def work() -> None:
-            try:
-                signals.done.emit(reader.read_slip(path))
-            except receipt_reader.ReadError as e:
-                signals.failed.emit(str(e))
-            except Exception as e:  # noqa: BLE001  想定外の失敗も画面に出して入力を続けられるようにする
-                signals.failed.emit(f"読み取りに失敗しました（{type(e).__name__}: {e}）")
-
-        threading.Thread(target=work, daemon=True).start()
+        path = self.file
+        self._read_job.start(lambda: reader.read_slip(path))
 
     def _finish_reading(self) -> None:
         self.reading = False
-        self.read_button.setText("✨ 読み取って入力")
+        self.read_button.setText(READ_LABEL)
         self._update_file()
 
     def _on_read_failed(self, message: str) -> None:
@@ -258,42 +247,9 @@ class SalarySlipDialog(QDialog):
         self.accept()
 
 
-class FieldLine(QFrame):
+def field_line(f: tax_return.Field) -> FormLine:
     """第一表の1欄：記号・項目・金額。"""
-
-    def __init__(self, f: tax_return.Field):
-        super().__init__()
-        self.setObjectName("formTotal" if f.total else "formLine")
-        no = label(f.no, "formNo")
-        no.setFixedWidth(28)
-        no.setAlignment(Qt.AlignCenter)
-        name = label(f.label)
-        value = AmountLabel(f.amount)
-        value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        if f.total:
-            name.setStyleSheet("font-weight: 700;")
-            value.setStyleSheet("font-weight: 700;")
-        elif f.amount == 0:
-            value.setObjectName("muted")
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(12, 5, 14, 5)
-        lay.setSpacing(10)
-        lay.addWidget(no)
-        lay.addWidget(name, 1)
-        if f.note:
-            lay.addWidget(label(f.note, "cardHint"))
-        lay.addWidget(value)
-
-
-def _card(title: str) -> tuple[Card, QVBoxLayout]:
-    card = Card()
-    lay = QVBoxLayout(card)
-    lay.setContentsMargins(6, 12, 6, 10)
-    lay.setSpacing(0)
-    head = label(title, "sectionTitle")
-    head.setContentsMargins(12, 0, 0, 6)
-    lay.addWidget(head)
-    return card, lay
+    return FormLine(f.no, f.label, f.amount, total=f.total, note=f.note)
 
 
 class ReturnPage(QWidget):
@@ -383,14 +339,9 @@ class ReturnPage(QWidget):
         self.result_box.setSpacing(16)
         self.body_layout.addLayout(self.result_box)
         self.body_layout.addStretch(1)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setWidget(self.body)
-        scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.addWidget(scroll)
+        lay.addWidget(transparent_scroll(self.body))
 
     # ----------------------------------------------------------------- render
     def refresh(self, year: int) -> None:
@@ -421,37 +372,26 @@ class ReturnPage(QWidget):
         self.edit_slip_button.setVisible(bool(slips))
         self.delete_slip_button.setVisible(bool(slips))
 
-    def _clear(self, layout) -> None:
-        while layout.count():
-            item = layout.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
-            elif item.layout() is not None:
-                self._clear(item.layout())
-
     def _render(self) -> None:
         r = self.result
-        self._clear(self.warnings_layout)
+        clear_layout(self.warnings_layout)
         for msg in r.warnings:
             w = label(f"⚠️  {msg}")
             w.setWordWrap(True)
             self.warnings_layout.addWidget(w)
         self.warnings_card.setVisible(bool(r.warnings))
 
-        self._clear(self.result_box)
+        clear_layout(self.result_box)
         # 第一表（左）と所得の計算（右）
         cols = QHBoxLayout()
         cols.setSpacing(16)
         left = QVBoxLayout()
         left.setSpacing(16)
         for section in dict.fromkeys(f.section for f in r.fields):
-            card, cl = _card(section)
+            card, cl = section_card(section)
             for f in r.fields:
                 if f.section == section:
-                    cl.addWidget(FieldLine(f))
+                    cl.addWidget(field_line(f))
             left.addWidget(card)
         left.addStretch(1)
         right = QVBoxLayout()
@@ -464,9 +404,9 @@ class ReturnPage(QWidget):
         self.result_box.addLayout(cols)
 
         self.result_box.addWidget(label("第二表", "pageSubtitle"))
-        card, cl = _card("所得の内訳（所得税及び復興特別所得税の源泉徴収税額）")
+        card, cl = section_card("所得の内訳（所得税及び復興特別所得税の源泉徴収税額）")
         if r.details:
-            cl.addWidget(_table(["所得の種類", "種目", "給与などの支払者", "法人番号又は所在地", "収入金額", "源泉徴収税額"],
+            cl.addWidget(amount_table(["所得の種類", "種目", "給与などの支払者", "法人番号又は所在地", "収入金額", "源泉徴収税額"],
                                 [[d.kind, d.item, d.payer, d.payer_ref, d.revenue, d.withholding]
                                  for d in r.details],
                                 {4, 5}))
@@ -486,13 +426,13 @@ class ReturnPage(QWidget):
 
     def _calc_card(self) -> Card:
         r = self.result
-        card, cl = _card(f"{r.income_type.label}の計算")
+        card, cl = section_card(f"{r.income_type.label}の計算")
         rows = [tax_return.Field("", "", "収入金額", r.revenue)]
         rows += [tax_return.Field("", "", f"　{name}", v) for name, v in r.expense_rows]
         rows.append(tax_return.Field("", "", "必要経費 計", r.expenses, total=True))
         rows.append(tax_return.Field("", "", "差引金額", r.profit, total=True, note="収入金額 − 必要経費"))
         for f in rows:
-            cl.addWidget(FieldLine(f))
+            cl.addWidget(field_line(f))
         return card
 
     # ---------------------------------------------------------------- actions
@@ -538,8 +478,7 @@ class ReturnPage(QWidget):
         if self.result is None:
             return
         if path is None:
-            path, _ = QFileDialog.getSaveFileName(
-                self, "CSVで保存", f"確定申告書_{self.year}年分.csv", "CSV (*.csv)")
+            path = ask_save_path(self, "CSV", f"確定申告書_{self.year}年分.csv")
         if path:
             write_return_csv(self.result, path)
 
@@ -547,7 +486,6 @@ class ReturnPage(QWidget):
         if self.result is None:
             return
         if path is None:
-            path, _ = QFileDialog.getSaveFileName(
-                self, "PDFで保存", f"確定申告書_{self.year}年分.pdf", "PDF (*.pdf)")
+            path = ask_save_path(self, "PDF", f"確定申告書_{self.year}年分.pdf")
         if path:
             html_to_pdf(return_to_html(self.result), f"{self.year}年分 確定申告書 記入値", path)
