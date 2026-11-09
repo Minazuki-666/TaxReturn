@@ -48,15 +48,6 @@ class IncomeDetail:
     withholding: int  # 源泉徴収税額
 
 
-@dataclass(frozen=True)
-class Check:
-    """扶養などの所得要件の判定（目安）。"""
-
-    title: str
-    ok: bool  # 要件を満たすか
-    detail: str
-
-
 @dataclass
 class TaxReturn:
     year: int
@@ -76,7 +67,6 @@ class TaxReturn:
     fields: list[Field]
     details: list[IncomeDetail]
     total_income: int  # 合計所得金額
-    checks: list[Check]
     warnings: list[str] = field(default_factory=list)
 
     def amount(self, no: str) -> int:
@@ -160,23 +150,9 @@ def build(ledger: Ledger, year: int) -> TaxReturn:
     if it.is_misc:
         details += _income_details(ledger, year, _LABEL[it])
 
-    # 扶養などの判定（目安）
-    other_than_salary = max(book_income, 0)
-    checks = [
-        Check("親の扶養控除の対象（扶養親族）", total_income <= rules.dependent_limit,
-              f"合計所得金額 {rules.dependent_limit:,}円以下"),
-        Check("特定親族特別控除の対象（19〜22歳）",
-              rules.dependent_limit < total_income <= rules.specific_relative_limit,
-              f"合計所得金額 {rules.dependent_limit + 1:,}〜{rules.specific_relative_limit:,}円（親の控除額は段階的）"),
-        Check("勤労学生控除", total_income <= rules.working_student_limit and other_than_salary
-              <= rules.working_student_other_limit,
-              f"合計所得金額 {rules.working_student_limit:,}円以下、かつ給与以外の所得 "
-              f"{rules.working_student_other_limit:,}円以下"),
-    ]
-
     warnings: list[str] = []
     if not rules.known:
-        warnings.append(f"{year}年分の給与所得控除・所得要件は未収録のため、近い年分の値で計算しています。")
+        warnings.append(f"{year}年分の給与所得控除は未収録のため、近い年分の値で計算しています。")
     if it.is_misc and profit < 0:
         warnings.append(f"雑所得が {profit:,}円の赤字です。赤字は0円として扱い、給与所得とは相殺できません。")
     if it.is_misc and settings.family_deduction:
@@ -195,5 +171,5 @@ def build(ledger: Ledger, year: int) -> TaxReturn:
         year=year, income_type=it, revenue=revenue, expenses=expenses, profit=profit,
         expense_rows=expense_rows, salary_slips=slips, salary_revenue=salary_revenue,
         salary_income=salary_income, withholding=withholding, social_insurance=social,
-        fields=fields, details=details, total_income=total_income, checks=checks, warnings=warnings,
+        fields=fields, details=details, total_income=total_income, warnings=warnings,
     )
