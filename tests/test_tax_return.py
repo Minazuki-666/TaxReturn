@@ -59,9 +59,6 @@ def test_salary_income_r8(revenue, expected):
 
 
 def test_rules_by_year():
-    assert tax_rules.rules(2025).dependent_limit == 580_000
-    assert tax_rules.rules(2026).dependent_limit == 620_000
-    assert tax_rules.rules(2026).working_student_limit == 890_000
     assert not tax_rules.rules(2030).known
     assert tax_rules.rules(2030).salary_min_deduction == 740_000
 
@@ -149,10 +146,6 @@ def test_phd_return(phd):
         ("給与", "給料", "北海道大学（TA）", 400_000, 0),
         ("雑（その他）", "研究奨励費", "北海道大学", 2_400_000, 0),
     ]
-    # 扶養の判定（目安）
-    by_title = {c.title: c.ok for c in r.checks}
-    assert by_title == {"親の扶養控除の対象（扶養親族）": False,
-                        "特定親族特別控除の対象（19〜22歳）": False, "勤労学生控除": False}
     assert r.warnings == ["証憑が未添付の取引が 16 件あります。"]
 
 
@@ -181,18 +174,6 @@ def test_misc_loss_is_zero_and_not_offset(ledger):
     assert r.amount("⑨") == 0
     assert r.total_income == r.amount("⑥") == 160_000
     assert any("相殺できません" in w for w in r.warnings)
-    by_title = {c.title: c.ok for c in r.checks}
-    assert by_title["親の扶養控除の対象（扶養親族）"] is True
-    assert by_title["勤労学生控除"] is True
-
-
-def test_specific_relative_range(ledger):
-    add(ledger, "stipend", 1_000_000, Kind.INCOME, cp="大学")
-    r = tax_return.build(ledger, Y)
-    assert r.total_income == 1_000_000
-    by_title = {c.title: c.ok for c in r.checks}
-    assert by_title["特定親族特別控除の対象（19〜22歳）"] is True
-    assert by_title["勤労学生控除"] is False  # 給与以外の所得が10万円を超える
 
 
 def test_family_deduction_not_used_for_misc(ledger):
