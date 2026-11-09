@@ -23,7 +23,7 @@ from PySide6.QtWidgets import (
 )
 
 from taxreturn.core.accounts import Category, IncomeType, Kind
-from taxreturn.core.ledger import Ledger, LedgerError, Transaction
+from taxreturn.core.ledger import Ledger, LedgerError, Transaction, is_evidence_suffix
 from taxreturn.ui.assets_page import AssetsPage
 from taxreturn.ui.breakdown_page import BreakdownPage
 from taxreturn.ui.return_page import ReturnPage
@@ -551,7 +551,15 @@ class MainWindow(QMainWindow):
         tx = self.selected()
         if tx is None or tx.evidence is None:
             return
-        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.ledger.evidence_path(tx.evidence))))
+        try:
+            path = self.ledger.evidence_path(tx.evidence)
+        except LedgerError as e:
+            QMessageBox.warning(self, "証憑を開けません", str(e))
+            return
+        if not is_evidence_suffix(path):
+            # 写真・PDF 以外（以前の版で取り込んだもの）は実行されないよう、入っているフォルダを開く
+            path = path.parent
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
     def show_first_run(self) -> None:
         """初回起動時に、読み取りに使う AI と API キーの登録を案内する。"""

@@ -6,7 +6,7 @@ import pytest
 from taxreturn.core import statement
 from taxreturn.core.accounts import Category, Kind
 from taxreturn.core.depreciation import Method
-from taxreturn.core.export import to_html, write_csv
+from taxreturn.core.export import safe_cell, to_html, write_csv
 from taxreturn.core.ledger import AssetDraft, Ledger, LedgerError, LineDraft, TransactionDraft, YearSettings
 
 
@@ -112,3 +112,24 @@ def test_html_export(sample):
     assert "2026年分 収支内訳書" in h
     assert "2,232,000" in h
     assert "ノートPC" in h
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("=HYPERLINK(\"http://x\")", "'=HYPERLINK(\"http://x\")"),
+    ("+1+2", "'+1+2"),
+    ("-2+3", "'-2+3"),
+    ("@SUM(A1)", "'@SUM(A1)"),
+    ("-", "-"),  # 1文字だけなら数式にならない
+    ("ノートPC", "ノートPC"),
+    (-1200, -1200),  # 数値はそのまま
+])
+def test_csv_cells_are_not_formulas(value, expected):
+    assert safe_cell(value) == expected
+
+
+def test_csv_export_escapes_formula_names(ledger, tmp_path):
+    ledger.add_asset(AssetDraft("=cmd|'/c calc'!A1", date(2026, 4, 1), 240_000, Method.STRAIGHT, 4))
+    path = tmp_path / "out.csv"
+    write_csv(statement.build(ledger, 2026), path)
+    rows = list(csv.reader(path.open(encoding="utf-8-sig")))
+    assert any(r[:1] == ["'=cmd|'/c calc'!A1"] for r in rows)

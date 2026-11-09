@@ -12,7 +12,7 @@ import pytest
 from PySide6.QtGui import QColor, QImage
 
 from taxreturn.core import receipt_reader as rr
-from taxreturn.core.accounts import Kind
+from taxreturn.core.accounts import Category, Kind
 from taxreturn.core.ledger import Ledger
 
 
@@ -500,3 +500,45 @@ def test_local_only_blocks_cloud_by_default(tmp_path, ledger, receipt, monkeypat
     rr.save_config(tmp_path, local_only=False)
     rr.save_provider(tmp_path, "anthropic", api_key="k")
     assert isinstance(rr.default_reader(tmp_path), rr.ClaudeReceiptReader)
+
+
+# ------------------------------------------------------------------ 安全確認
+@pytest.mark.parametrize("url, ok", [
+    ("https://api.example.com/v1", True),
+    ("http://localhost:11434/v1", True),
+    ("http://192.168.1.10:8080/v1", True),
+    ("http://api.example.com/v1", False),  # インターネット上の http は暗号化されない
+    ("file:///etc/passwd", False),
+    ("ftp://example.com", False),
+])
+def test_check_api_url(url, ok):
+    if ok:
+        rr.check_api_url(url)
+    else:
+        with pytest.raises(rr.ReadError):
+            rr.check_api_url(url)
+        with pytest.raises(rr.ReadError):
+            rr.OpenAICompatibleReader("key", "m", url)
+
+
+def test_windows_batch_rejects_unsafe_account_names(ledger, receipt, monkeypatch):
+    """npm 版（claude.cmd）を呼ぶとき、cmd.exe が解釈する記号を含む科目名は渡さない。"""
+    monkeypatch.setattr(rr.sys, "platform", "win32")
+    monkeypatch.setattr(rr.shutil, "which", lambda cmd: rf"C:\npm\{cmd}.CMD")
+    out = json.dumps({"is_error": False, "structured_output": amazon_json(), "usage": {}})
+    run = FakeRunner(out=out)
+    rr.make_reader("claude_code", None, runner=run).read(receipt, ledger.accounts())
+    assert len(run.calls) == 1  # 既定の科目だけなら呼べる（JSON の " は問題にしない）
+    ledger.add_account("会費&calc", Category.EXPENSE)
+    with pytest.raises(rr.ReadError, match="&"):
+        rr.make_reader("claude_code", None, runner=run).read(receipt, ledger.accounts())
+    assert len(run.calls) == 1  # コマンドは呼ばれていない
+
+
+def test_exe_is_not_restricted(ledger, receipt, monkeypatch):
+    monkeypatch.setattr(rr.sys, "platform", "win32")
+    monkeypatch.setattr(rr.shutil, "which", lambda cmd: rf"C:\bin\{cmd}.exe")
+    ledger.add_account("会費&calc", Category.EXPENSE)
+    run = FakeRunner(out=json.dumps({"is_error": False, "structured_output": amazon_json(), "usage": {}}))
+    rr.make_reader("claude_code", None, runner=run).read(receipt, ledger.accounts())
+    assert len(run.calls) == 1

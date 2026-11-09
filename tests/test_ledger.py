@@ -316,3 +316,45 @@ def test_rename_all_evidence_fixes_old_names(ledger, receipt):
     assert ev.stored_path == "evidence/2026/2026-06-01_丸善_3000円_新聞図書費.pdf"
     assert ledger.evidence_path(ev).exists() and not (ledger.data_dir / old_rel).exists()
     assert ledger.rename_all_evidence() == 0  # 2回目は何もしない
+
+
+# ------------------------------------------------------------------ 証憑の安全確認
+def _point_evidence_to(ledger, tx_id, stored_path):
+    ledger.conn.execute("UPDATE evidences SET stored_path = ? WHERE transaction_id = ?", (stored_path, tx_id))
+    ledger.conn.commit()
+
+
+@pytest.mark.parametrize("make_path", [
+    lambda d: "../victim.txt",
+    lambda d: "evidence/../../victim.txt",
+    lambda d: str(d.parent / "victim.txt"),  # 絶対パス
+])
+def test_evidence_outside_data_dir_is_never_touched(tmp_path, receipt, make_path):
+    """書き換えられた帳簿でも、データフォルダの外のファイルを動かしたり開いたりしない。"""
+    data = tmp_path / "data"
+    victim = tmp_path / "victim.txt"
+    victim.write_text("secret")
+    ledger = Ledger(data)
+    tx_id = ledger.add_transaction(draft(ledger), evidence_file=receipt())
+    _point_evidence_to(ledger, tx_id, make_path(data))
+    ev = ledger.transaction(tx_id).evidence
+    with pytest.raises(LedgerError, match="保存場所が正しくありません"):
+        ledger.evidence_path(ev)
+    assert ledger.rename_all_evidence() == 0
+    ledger.update_transaction(tx_id, draft(ledger, amount=2200))
+    ledger.delete_transaction(tx_id)
+    assert victim.read_text() == "secret"
+    assert not list((data / "evidence").rglob("*victim*"))
+    ledger.close()
+
+
+@pytest.mark.parametrize("name", ["receipt.pdf.exe", "invoice.bat", "a.lnk", "noext", "page.html"])
+def test_evidence_rejects_non_document_files(ledger, receipt, name):
+    with pytest.raises(LedgerError, match="証憑にできません"):
+        ledger.add_transaction(draft(ledger), evidence_file=receipt(name))
+    assert ledger.transactions(draft(ledger).tx_date.year) == []  # 取引も残らない
+
+
+@pytest.mark.parametrize("name", ["a.JPG", "b.heic", "c.pdf", "d.webp"])
+def test_evidence_accepts_photos_and_pdf(ledger, receipt, name):
+    ledger.add_transaction(draft(ledger), evidence_file=receipt(name))
