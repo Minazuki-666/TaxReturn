@@ -25,6 +25,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    from PySide6.QtCore import QTimer
     from PySide6.QtWidgets import QApplication, QMessageBox
 
     from taxreturn.core.ledger import Ledger, LedgerError
@@ -47,6 +48,7 @@ def main(argv: list[str] | None = None) -> int:
 
     window = MainWindow(ledger)
     window.show()
+    QTimer.singleShot(0, window.show_first_run)  # 画面が出てから初回の案内を開く
     try:
         return app.exec()
     finally:

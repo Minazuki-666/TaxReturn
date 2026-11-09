@@ -135,7 +135,7 @@ def test_settings_dialog_saves_key(qtbot, tmp_path, monkeypatch):
     dlg.model_combo.setCurrentIndex(dlg.model_combo.findData("claude-haiku-5-5"))
     dlg._save()
     cfg = rr.load_config(tmp_path)
-    assert cfg == {"provider": "anthropic",
+    assert cfg == {"provider": "anthropic", "setup_done": True,
                    "providers": {"anthropic": {"api_key": "sk-ant-test", "model": "claude-haiku-5-5"}}}
     dlg2 = SettingsDialog(tmp_path)
     qtbot.addWidget(dlg2)

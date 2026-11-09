@@ -31,11 +31,14 @@ from taxreturn.ui.widgets import button, label
 class SettingsDialog(QDialog):
     """提供元を切り替えると、その提供元のキー・モデル・URL を表示する（入力途中の値は提供元ごとに保つ）。"""
 
-    def __init__(self, data_dir: Path, parent: QWidget | None = None, ledger: Ledger | None = None):
+    def __init__(self, data_dir: Path, parent: QWidget | None = None, ledger: Ledger | None = None,
+                 first_run: bool = False):
+        """first_run: 初回起動時の案内として、読み取りに使う AI の項目だけを出す。"""
         super().__init__(parent)
         self.data_dir = Path(data_dir)
         self.ledger = ledger
-        self.setWindowTitle("設定")
+        self.first_run = first_run
+        self.setWindowTitle("はじめに" if first_run else "設定")
         self.setMinimumWidth(600)
         cfg = rr.load_config(self.data_dir)
         # 提供元ごとの入力値（保存前の編集も含む）
@@ -101,9 +104,9 @@ class SettingsDialog(QDialog):
         backup_row.addWidget(self.backup_button)
         backup_row.addWidget(self.backup_status, 1)
 
-        save = button("保存", "primary")
+        save = button("保存して始める" if first_run else "保存", "primary")
         save.clicked.connect(self._save)
-        cancel = button("キャンセル", "ghost")
+        cancel = button("あとで設定する" if first_run else "キャンセル", "ghost")
         cancel.clicked.connect(self.reject)
         footer = QHBoxLayout()
         footer.addStretch(1)
@@ -114,7 +117,17 @@ class SettingsDialog(QDialog):
         lay = QVBoxLayout(body)
         lay.setContentsMargins(26, 22, 26, 8)
         lay.setSpacing(8)
-        lay.addWidget(label("設定", "pageTitle"))
+        if first_run:
+            lay.addWidget(label("ようこそ", "pageTitle"))
+            welcome = label(
+                "はじめに、証憑（レシート・領収書）の読み取りに使う AI と、あなた自身の API キーを登録してください。"
+                "API キーは各社のサイトで発行でき、読み取りの利用料はあなたのアカウントに請求されます。"
+                "読み取りを使わない場合は「あとで設定する」を押してください（左下の「設定」からいつでも登録できます）。",
+                "cardHint")
+            welcome.setWordWrap(True)
+            lay.addWidget(welcome)
+        else:
+            lay.addWidget(label("設定", "pageTitle"))
         lay.addSpacing(8)
         lay.addWidget(label("証憑の読み取り（AI）", "sectionTitle"))
         hint = label(
@@ -137,6 +150,12 @@ class SettingsDialog(QDialog):
         lay.addWidget(self.model_combo)
         lay.addWidget(self.auto_read_check)
 
+        # 表示・データの項目（初回の案内では出さない）
+        self.more = QWidget()
+        lay_main = lay
+        lay = QVBoxLayout(self.more)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
         lay.addSpacing(14)
         lay.addWidget(label("表示", "sectionTitle"))
         lay.addWidget(label("テーマ", "fieldLabel"))
@@ -154,6 +173,9 @@ class SettingsDialog(QDialog):
         lay.addWidget(self.dir_note)
         lay.addWidget(label("バックアップ", "fieldLabel"))
         lay.addLayout(backup_row)
+        lay = lay_main
+        lay.addWidget(self.more)
+        self.more.setVisible(not first_run)
         lay.addStretch(1)
 
         scroll = QScrollArea()
@@ -165,11 +187,16 @@ class SettingsDialog(QDialog):
         outer.addWidget(scroll, 1)
         footer.setContentsMargins(26, 8, 26, 20)
         outer.addLayout(footer)
-        self.resize(640, 760)
+        self.resize(640, 600 if first_run else 760)
 
         self.provider_combo.currentIndexChanged.connect(lambda _i: self._show_provider(self.provider()))
         self.provider_combo.setCurrentIndex(self.provider_combo.findData(rr.provider_id(self.data_dir)))
         self._show_provider(self.provider())
+
+    def reject(self) -> None:
+        if self.first_run:  # 「あとで設定する」：次の起動からは案内しない
+            rr.save_config(self.data_dir, setup_done=True)
+        super().reject()
 
     def provider(self) -> str:
         return self.provider_combo.currentData()
@@ -265,9 +292,17 @@ class SettingsDialog(QDialog):
         choice = self.theme_combo.currentData()
         rr.save_config(self.data_dir, auto_read=True if self.auto_read_check.isChecked() else None,
                        theme=None if choice == "system" else choice)
+        rr.save_config(self.data_dir, setup_done=True)
         app = QApplication.instance()
         if app is not None:
             theme.apply(app, theme.dark_for(choice, app))
         if self.new_dir is not None and self.new_dir != self.data_dir:
             app_settings.set_saved_data_dir(self.new_dir)
         self.accept()
+
+
+def needs_first_run(data_dir: Path) -> bool:
+    """初回の案内を出すか：まだ案内しておらず、読み取りの AI も使える状態になっていないとき。"""
+    if rr.load_config(data_dir).get("setup_done"):
+        return False
+    return rr.default_reader(data_dir) is None
