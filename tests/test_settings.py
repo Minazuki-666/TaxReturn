@@ -165,6 +165,8 @@ def test_first_run_not_shown_with_env_key(ledger, monkeypatch):
     from taxreturn.ui.settings_dialog import needs_first_run
 
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-env")
+    assert needs_first_run(ledger.data_dir)  # 外部送信しない設定（初期値）では使えないので案内する
+    rr.save_config(ledger.data_dir, local_only=False)
     assert not needs_first_run(ledger.data_dir)
 
 
@@ -194,3 +196,33 @@ def test_theme_icons_exist_for_combo_arrow_and_check():
         for p in paths:
             text = open(p, encoding="utf-8").read()
             assert text.startswith("<svg") and (t.muted in text or t.on_primary in text)
+
+
+
+def test_local_only_checkbox(qtbot, ledger):
+    dlg = dialog(qtbot, ledger)
+    assert dlg.local_only_check.isChecked()  # 初期値はオン
+    assert dlg.send_note.isVisibleTo(dlg)  # Anthropic は外部なので注意を出す
+    dlg.provider_combo.setCurrentIndex(dlg.provider_combo.findData("custom"))
+    dlg.url_edit.setText("http://localhost:11434/v1")
+    assert not dlg.send_note.isVisibleTo(dlg)
+    dlg.url_edit.setText("https://openrouter.ai/api/v1")
+    assert dlg.send_note.isVisibleTo(dlg)
+    dlg.local_only_check.setChecked(False)
+    assert not dlg.send_note.isVisibleTo(dlg)
+    dlg._save()
+    assert rr.load_config(ledger.data_dir)["local_only"] is False and not rr.local_only(ledger.data_dir)
+    dlg2 = dialog(qtbot, ledger)
+    assert not dlg2.local_only_check.isChecked()
+    dlg2.local_only_check.setChecked(True)
+    dlg2._save()
+    assert "local_only" not in rr.load_config(ledger.data_dir) and rr.local_only(ledger.data_dir)
+
+
+def test_cli_provider_hides_key(qtbot, ledger):
+    dlg = dialog(qtbot, ledger)
+    dlg.provider_combo.setCurrentIndex(dlg.provider_combo.findData("claude_code"))
+    assert not dlg.key_edit.isVisibleTo(dlg) and "claude" in dlg.provider_hint.text()
+    assert dlg.model() == "" and dlg.model_combo.count() == 4
+    dlg.provider_combo.setCurrentIndex(dlg.provider_combo.findData("anthropic"))
+    assert dlg.key_edit.isVisibleTo(dlg) and dlg.model() == "latest:sonnet"

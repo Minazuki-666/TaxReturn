@@ -58,11 +58,20 @@ class SettingsDialog(QDialog):
         key_row = QHBoxLayout()
         key_row.addWidget(self.key_edit, 1)
         key_row.addWidget(self.show_key)
+        self.key_label = label("API キー", "fieldLabel")
+
+        self.local_only_check = QCheckBox("証憑を外部に送信しない（この PC やネットワーク内の AI だけで読み取る）")
+        self.local_only_check.setChecked(rr.local_only(self.data_dir))
+        self.local_only_check.toggled.connect(lambda _on: self._update_send_note())
+        self.send_note = label("", "cardHint")
+        self.send_note.setWordWrap(True)
+        self.send_note.setProperty("tone", "warn")
 
         self.model_combo = QComboBox()
         self.model_combo.setEditable(True)  # 一覧にない新しいモデルも入力できる
         self.url_label = label("API の URL", "fieldLabel")
-        self.url_edit = QLineEdit(placeholderText="例：https://openrouter.ai/api/v1、http://localhost:11434/v1")
+        self.url_edit = QLineEdit(placeholderText="例：http://localhost:11434/v1（Ollama）、https://openrouter.ai/api/v1")
+        self.url_edit.textChanged.connect(lambda _t: self._update_send_note())
 
         self.provider_hint = label("", "cardHint")
         self.provider_hint.setWordWrap(True)
@@ -120,8 +129,10 @@ class SettingsDialog(QDialog):
         if first_run:
             lay.addWidget(label("ようこそ", "pageTitle"))
             welcome = label(
-                "はじめに、証憑（レシート・領収書）の読み取りに使う AI と、あなた自身の API キーを登録してください。"
-                "API キーは各社のサイトで発行でき、読み取りの利用料はあなたのアカウントに請求されます。"
+                "はじめに、証憑（レシート・領収書）の読み取りに使う AI を設定してください。"
+                "初期設定では証憑を外部に送信しません（この PC などで動く AI だけを使います）。"
+                "Claude・OpenAI・Gemini を使う場合はチェックを外し、あなた自身の API キーを登録してください"
+                "（利用料はあなたのアカウントに請求されます）。Claude Code・Codex ならキーは不要です。"
                 "読み取りを使わない場合は「あとで設定する」を押してください（左下の「設定」からいつでも登録できます）。",
                 "cardHint")
             welcome.setWordWrap(True)
@@ -136,13 +147,16 @@ class SettingsDialog(QDialog):
         hint.setWordWrap(True)
         lay.addWidget(hint)
         lay.addSpacing(6)
+        lay.addWidget(self.local_only_check)
+        lay.addSpacing(4)
         lay.addWidget(label("使う AI", "fieldLabel"))
         lay.addWidget(self.provider_combo)
         lay.addWidget(self.provider_hint)
+        lay.addWidget(self.send_note)
         lay.addSpacing(4)
         lay.addWidget(self.url_label)
         lay.addWidget(self.url_edit)
-        lay.addWidget(label("API キー", "fieldLabel"))
+        lay.addWidget(self.key_label)
         lay.addLayout(key_row)
         lay.addWidget(self.env_note)
         lay.addSpacing(4)
@@ -187,7 +201,7 @@ class SettingsDialog(QDialog):
         outer.addWidget(scroll, 1)
         footer.setContentsMargins(26, 8, 26, 20)
         outer.addLayout(footer)
-        self.resize(640, 600 if first_run else 760)
+        self.resize(640, 700 if first_run else 760)
 
         self.provider_combo.currentIndexChanged.connect(lambda _i: self._show_provider(self.provider()))
         self.provider_combo.setCurrentIndex(self.provider_combo.findData(rr.provider_id(self.data_dir)))
@@ -231,16 +245,38 @@ class SettingsDialog(QDialog):
         self.url_label.setVisible(custom)
         self.url_edit.setVisible(custom)
         self.url_edit.setText(v.get("base_url", ""))
+        for w in (self.key_label, self.key_edit, self.show_key):
+            w.setVisible(not p.is_cli)
         if custom:
             self.provider_hint.setText(
-                "OpenAI の Chat Completions と同じ形式の API（OpenRouter、手元の Ollama など）を使います。"
+                "OpenAI の Chat Completions と同じ形式の API（手元の Ollama・LM Studio、OpenRouter など）を使います。"
                 "画像の入力と JSON スキーマでの出力に対応したモデルを指定してください。")
+        elif p.is_cli:
+            self.provider_hint.setText(
+                f"この PC にインストールした {p.command} コマンドで読み取ります。API キーは不要で、"
+                f"{'Claude' if pid == 'claude_code' else 'ChatGPT'} のサブスクリプションの範囲で使えます。"
+                f'事前にターミナルで {p.command} を一度起動してログインしてください'
+                f'（<a href="{p.key_page}">導入方法</a>）。')
         else:
             self.provider_hint.setText(f'API キーは <a href="{p.key_page}">{p.key_page}</a> で発行できます。'
-                                       "モデル欄には一覧にないモデル名も入力できます。")
-        env = rr.env_key(pid)
+                                       "「最新版（自動）」を選ぶと、読み取りのたびにその系統の最新モデルを使います。"
+                                       "一覧にないモデル名も入力できます。")
+        env = rr.env_key(pid) if p.env else None
         self.env_note.setText(f"環境変数 {p.env} が設定されているため、そちらが優先されます。" if env else "")
         self.env_note.setVisible(bool(env))
+        self._update_send_note()
+
+    def _update_send_note(self) -> None:
+        pid = self.provider()
+        url = self.url_edit.text().strip() if pid == "custom" else None
+        blocked = self.local_only_check.isChecked() and rr.sends_outside(pid, url)
+        if blocked:
+            self.send_note.setText(
+                "「外部に送信しない」がオンのため、この AI では読み取れません。使うにはチェックを外してください"
+                "（証憑の画像がこの会社のサーバーに送られます）。" if pid != "custom" else
+                "「外部に送信しない」がオンのため、この PC かネットワーク内の URL（例：http://localhost:11434/v1）"
+                "だけ使えます。")
+        self.send_note.setVisible(blocked)
 
     # ------------------------------------------------------------ データ
     def _show_last_backup(self, stamp: str | None) -> None:
@@ -290,7 +326,8 @@ class SettingsDialog(QDialog):
             rr.save_provider(self.data_dir, pid, api_key=v.get("api_key"), model=v.get("model"),
                              base_url=v.get("base_url"), select=pid == current)
         choice = self.theme_combo.currentData()
-        rr.save_config(self.data_dir, auto_read=True if self.auto_read_check.isChecked() else None,
+        rr.save_config(self.data_dir, local_only=None if self.local_only_check.isChecked() else False,
+                       auto_read=True if self.auto_read_check.isChecked() else None,
                        theme=None if choice == "system" else choice)
         rr.save_config(self.data_dir, setup_done=True)
         app = QApplication.instance()
@@ -305,4 +342,4 @@ def needs_first_run(data_dir: Path) -> bool:
     """初回の案内を出すか：まだ案内しておらず、読み取りの AI も使える状態になっていないとき。"""
     if rr.load_config(data_dir).get("setup_done"):
         return False
-    return rr.default_reader(data_dir) is None
+    return not rr.reader_ready(data_dir)
