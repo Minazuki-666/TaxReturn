@@ -178,3 +178,26 @@ def test_haiku_has_no_server_fallback(ledger, receipt):
     assert "fallbacks" not in client.calls[0] and "betas" not in client.calls[0]
     rr.ClaudeReceiptReader("k", model="claude-sonnet-5-5", client=client).read(receipt, ledger.accounts())
     assert client.calls[1]["fallbacks"] == "default"
+
+
+def test_to_draft_folds_discount_lines(ledger):
+    d = rr.to_draft(amazon_json(total=8127, items=[
+        {"account": "消耗品費", "description": "プロテインシェイカー", "amount": 840},
+        {"account": "新聞図書費", "description": "統計学の教科書", "amount": 7587},
+        {"account": "雑費", "description": "クーポン", "amount": -300},
+    ]), ledger.accounts())
+    assert [(i.account_id, i.amount) for i in d.items] == [
+        (acc(ledger, "supplies").id, 840), (acc(ledger, "books").id, 7287)]
+    assert sum(i.amount for i in d.items) == d.total
+    assert any("クーポン" in n and "300円" in n for n in d.notes)
+    assert not any("ずれ" in n for n in d.notes)
+
+
+def test_to_draft_discount_larger_than_previous_item(ledger):
+    d = rr.to_draft(amazon_json(total=7427, items=[
+        {"account": "新聞図書費", "description": "統計学の教科書", "amount": 7587},
+        {"account": "消耗品費", "description": "プロテインシェイカー", "amount": 840},
+        {"account": "消耗品費", "description": "値引き", "amount": -1000},
+    ]), ledger.accounts())
+    assert [i.amount for i in d.items] == [7427]  # 値引きで 0円になった品目は消える
+    assert all(i.amount > 0 for i in d.items) and sum(i.amount for i in d.items) == 7427

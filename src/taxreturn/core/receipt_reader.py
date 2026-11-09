@@ -204,15 +204,36 @@ def to_draft(data: dict, accounts: list[Account]) -> ReceiptDraft:
     notes = [str(n) for n in data.get("notes") or [] if str(n).strip()]
 
     items: list[ItemDraft] = []
+    discounts: list[tuple[int, str, int]] = []  # (直前の品目の位置, 摘要, 値引き額)
     for it in data.get("items") or []:
+        amount = int(it.get("amount") or 0)
+        desc = str(it.get("description", "")).strip()
+        if amount < 0:  # 値引き・クーポンの行。明細は正の金額しか持てないので品目から引く
+            discounts.append((len(items) - 1, desc, -amount))
+            continue
+        if amount == 0:
+            continue
         a = by_name.get(it.get("account", ""))
         if a is None:
             notes.append(f"科目「{it.get('account', '')}」は{kind.label}に使えないため「{fallback.name}」にしました。")
             a = fallback
-        amount = int(it.get("amount") or 0)
-        if amount <= 0:
-            continue
-        items.append(ItemDraft(a.id, str(it.get("description", "")).strip(), amount))
+        items.append(ItemDraft(a.id, desc, amount))
+    for pos, desc, off in discounts:
+        label = f"「{desc}」" if desc else "値引き"
+        left = off
+        # 直前の品目から引き、足りなければ金額の大きい品目から順に引く
+        order = ([pos] if 0 <= pos < len(items) else []) + sorted(
+            (i for i in range(len(items)) if i != pos), key=lambda i: -items[i].amount)
+        for i in order:
+            take = min(left, items[i].amount)
+            if take > 0:
+                items[i] = ItemDraft(items[i].account_id, items[i].description, items[i].amount - take)
+                left -= take
+            if not left:
+                break
+        if left < off:
+            notes.append(f"{label}（{off:,}円）を品目の金額から差し引きました。")
+    items = [i for i in items if i.amount > 0]
 
     total = max(int(data.get("total") or 0), 0)
     if not items and total:
