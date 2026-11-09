@@ -15,7 +15,6 @@
 
 ![取引の入力](docs/screenshot-dialog.png)
 ![証憑の読み取り](docs/screenshot-read.png)
-
 ![設定](docs/screenshot-settings.png)
 ![ダークモード](docs/screenshot-dark.png)
 
