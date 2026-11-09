@@ -1,0 +1,9 @@
+{
+  "kind": "expense",
+  "date": "2026-09-05",
+  "counterparty": "日本応用統計学会",
+  "total": 8000,
+  "accounts": {
+    "conference": 8000
+  }
+}

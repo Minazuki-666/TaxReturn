@@ -1,0 +1,10 @@
+{
+  "kind": "expense",
+  "date": "2026-10-13",
+  "counterparty": "ネットモール",
+  "total": 5500,
+  "accounts": {
+    "supplies": 1980,
+    "books": 3520
+  }
+}

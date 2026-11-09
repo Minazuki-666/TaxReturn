@@ -1,0 +1,9 @@
+{
+  "kind": "expense",
+  "date": "2026-03-18",
+  "counterparty": "まるやま",
+  "total": 1800,
+  "accounts": {
+    "supplies": 1800
+  }
+}

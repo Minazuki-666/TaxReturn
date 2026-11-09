@@ -1,0 +1,15 @@
+{
+  "kind": "expense",
+  "date": "2026-05-02",
+  "counterparty": "カメラのデンキヤ",
+  "total": 168000,
+  "accounts": [
+    {
+      "fixed_asset": 168000
+    },
+    {
+      "fixed_asset": 165020,
+      "supplies": 2980
+    }
+  ]
+}

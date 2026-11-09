@@ -1,0 +1,9 @@
+{
+  "kind": "expense",
+  "date": "2026-04-08",
+  "counterparty": "ファミリーストア",
+  "total": 935,
+  "accounts": {
+    "supplies": 935
+  }
+}

@@ -21,6 +21,8 @@ from taxreturn.core.accounts import Category, Kind
 from taxreturn.core.ledger import Account
 
 DEFAULT_MODEL = "claude-opus-5-5"
+# サーバー側のフォールバック（fallbacks: "default"）を受け付けるモデル
+FALLBACK_MODELS = frozenset({"claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"})
 IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
                ".gif": "image/gif", ".webp": "image/webp"}
 PDF_TYPE = "application/pdf"
@@ -242,6 +244,7 @@ class ClaudeReceiptReader:
             client = anthropic.Anthropic(api_key=api_key, timeout=120.0, max_retries=2)
         self.client = client
         self.model = model
+        self.last_usage = None
 
     def read(self, path: Path, accounts: list[Account]) -> ReceiptDraft:
         import anthropic
@@ -251,23 +254,27 @@ class ClaudeReceiptReader:
         account_list = "\n".join(
             f"- {a.name}（{'収入' if a.category is Category.INCOME else '支出'}）" for a in usable
         )
+        request = dict(
+            model=self.model,
+            max_tokens=16000,
+            system=SYSTEM_PROMPT,
+            messages=[{
+                "role": "user",
+                "content": [
+                    content_block(path),
+                    {"type": "text", "text": f"科目一覧:\n{account_list}\n\nこの証憑を読み取ってください。"},
+                ],
+            }],
+            output_config={"format": {"type": "json_schema", "schema": output_schema(names)}},
+        )
         try:
-            response = self.client.beta.messages.create(
-                model=self.model,
-                max_tokens=16000,
-                system=SYSTEM_PROMPT,
-                messages=[{
-                    "role": "user",
-                    "content": [
-                        content_block(path),
-                        {"type": "text", "text": f"科目一覧:\n{account_list}\n\nこの証憑を読み取ってください。"},
-                    ],
-                }],
-                output_config={"format": {"type": "json_schema", "schema": output_schema(names)}},
+            if self.model in FALLBACK_MODELS:
                 # 安全上の理由で断られた場合は、サーバー側で別のモデルに切り替えて続ける
-                betas=["server-side-fallback-2026-07-01"],
-                fallbacks="default",
-            )
+                response = self.client.beta.messages.create(
+                    **request, betas=["server-side-fallback-2026-07-01"], fallbacks="default")
+            else:
+                # Haiku などサーバー側のフォールバックがないモデルは通常の呼び出し
+                response = self.client.messages.create(**request)
         except anthropic.AuthenticationError as e:
             raise ReadError("API キーが正しくありません。設定を確認してください。") from e
         except anthropic.PermissionDeniedError as e:
@@ -285,6 +292,7 @@ class ClaudeReceiptReader:
             raise ReadError("この証憑は読み取れませんでした。手で入力してください。")
         if response.stop_reason == "max_tokens":
             raise ReadError("読み取り結果が長すぎて途中で切れました。明細の少ない証憑で試してください。")
+        self.last_usage = getattr(response, "usage", None)  # 評価用：使ったトークン数
         text = next((b.text for b in response.content if b.type == "text"), "")
         try:
             data = json.loads(text)

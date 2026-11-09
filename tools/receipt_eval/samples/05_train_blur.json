@@ -1,0 +1,9 @@
+{
+  "kind": "expense",
+  "date": "2026-09-04",
+  "counterparty": "北日本旅客鉄道",
+  "total": 8910,
+  "accounts": {
+    "travel": 8910
+  }
+}

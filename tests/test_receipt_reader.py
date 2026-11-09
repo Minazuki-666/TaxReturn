@@ -45,6 +45,7 @@ class FakeClient:
         self.calls = []
         self.text, self.stop_reason, self.error = text, stop_reason, error
         self.beta = SimpleNamespace(messages=SimpleNamespace(create=self._create))
+        self.messages = SimpleNamespace(create=self._create)
 
     def _create(self, **kw):
         self.calls.append(kw)
@@ -169,3 +170,11 @@ def test_config_roundtrip(tmp_path, monkeypatch):
     assert rr.api_key(tmp_path) is None
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-env")
     assert rr.api_key(tmp_path) == "sk-env"
+
+
+def test_haiku_has_no_server_fallback(ledger, receipt):
+    client = FakeClient(json.dumps(amazon_json(), ensure_ascii=False))
+    rr.ClaudeReceiptReader("k", model="claude-haiku-5-5", client=client).read(receipt, ledger.accounts())
+    assert "fallbacks" not in client.calls[0] and "betas" not in client.calls[0]
+    rr.ClaudeReceiptReader("k", model="claude-sonnet-5-5", client=client).read(receipt, ledger.accounts())
+    assert client.calls[1]["fallbacks"] == "default"

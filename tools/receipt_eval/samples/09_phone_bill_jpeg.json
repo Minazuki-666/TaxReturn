@@ -1,0 +1,9 @@
+{
+  "kind": "expense",
+  "date": "2026-07-27",
+  "counterparty": "ほっかいモバイル",
+  "total": 6820,
+  "accounts": {
+    "communication": 6820
+  }
+}
