@@ -1,0 +1,172 @@
+from datetime import date
+
+import pytest
+
+from taxreturn.core.accounts import Category, Kind
+from taxreturn.core.ledger import Ledger, LedgerError, TransactionDraft
+
+
+@pytest.fixture
+def ledger(tmp_path):
+    lg = Ledger(tmp_path / "data")
+    yield lg
+    lg.close()
+
+
+@pytest.fixture
+def receipt(tmp_path):
+    def make(name="receipt.jpg", content=b"receipt-1"):
+        p = tmp_path / name
+        p.write_bytes(content)
+        return p
+
+    return make
+
+
+def acc(ledger, code):
+    return next(a for a in ledger.accounts() if a.code == code)
+
+
+def draft(ledger, code="supplies", amount=1100, **kw):
+    a = acc(ledger, code)
+    kind = Kind.INCOME if a.category is Category.INCOME else Kind.EXPENSE
+    return TransactionDraft(
+        tx_date=kw.pop("tx_date", date(2026, 3, 15)), kind=kind, account_id=a.id, amount=amount, **kw
+    )
+
+
+def test_default_accounts_follow_form_order(ledger):
+    names = [a.name for a in ledger.accounts()]
+    assert names[0] == "売上（収入）金額"
+    assert names[-1] == "雑費"
+    assert "減価償却費" in names
+    assert "減価償却費" not in [a.name for a in ledger.accounts(include_auto=False)]
+
+
+def test_kind_filters_accounts(ledger):
+    income = {a.category for a in ledger.accounts(Kind.INCOME)}
+    expense = {a.category for a in ledger.accounts(Kind.EXPENSE)}
+    assert income == {Category.INCOME}
+    assert expense == {Category.COST, Category.EXPENSE}
+
+
+def test_add_and_read_transaction(ledger):
+    tx_id = ledger.add_transaction(
+        draft(ledger, description="プリンタ用紙", counterparty="文具店", business_ratio=100)
+    )
+    tx = ledger.transaction(tx_id)
+    assert tx.account.name == "消耗品費"
+    assert tx.description == "プリンタ用紙"
+    assert tx.counterparty == "文具店"
+    assert tx.amount == 1100
+    assert tx.evidence is None
+
+
+def test_business_ratio_rounds_down(ledger):
+    tx_id = ledger.add_transaction(draft(ledger, "communication", amount=3333, business_ratio=50))
+    assert ledger.transaction(tx_id).booked_amount == 1666
+
+
+@pytest.mark.parametrize("amount", [0, -1])
+def test_rejects_non_positive_amount(ledger, amount):
+    with pytest.raises(LedgerError):
+        ledger.add_transaction(draft(ledger, amount=amount))
+
+
+def test_rejects_kind_account_mismatch(ledger):
+    d = draft(ledger, "sales")
+    d.kind = Kind.EXPENSE
+    with pytest.raises(LedgerError, match="選べません"):
+        ledger.add_transaction(d)
+
+
+def test_rejects_manual_depreciation(ledger):
+    with pytest.raises(LedgerError, match="固定資産台帳"):
+        ledger.add_transaction(draft(ledger, "depreciation"))
+
+
+def test_evidence_is_copied_and_linked(ledger, receipt):
+    src = receipt()
+    tx_id = ledger.add_transaction(draft(ledger), evidence_file=src)
+    ev = ledger.transaction(tx_id).evidence
+    assert ev is not None
+    assert ev.original_name == "receipt.jpg"
+    stored = ledger.evidence_path(ev)
+    assert stored.read_bytes() == b"receipt-1"
+    assert stored.parent.name == "2026"
+
+
+def test_same_file_cannot_link_to_two_transactions(ledger, receipt):
+    ledger.add_transaction(draft(ledger), evidence_file=receipt())
+    copy = receipt("copy.jpg")  # 名前が違っても中身が同じなら重複
+    with pytest.raises(LedgerError, match="すでに別の取引"):
+        ledger.add_transaction(draft(ledger, amount=500), evidence_file=copy)
+    # 失敗した取引は登録されない
+    assert len(ledger.transactions(2026)) == 1
+
+
+def test_one_evidence_per_transaction(ledger, receipt):
+    tx_id = ledger.add_transaction(draft(ledger), evidence_file=receipt())
+    other = receipt("b.jpg", b"receipt-2")
+    with pytest.raises(LedgerError, match="すでに証憑"):
+        ledger.attach_evidence(tx_id, other)
+    ev = ledger.attach_evidence(tx_id, other, replace=True)
+    assert ev.original_name == "b.jpg"
+    removed = ledger.data_dir / "evidence" / "_removed"
+    assert len(list(removed.iterdir())) == 1
+
+
+def test_failed_replace_keeps_old_evidence(ledger, receipt):
+    a = ledger.add_transaction(draft(ledger), evidence_file=receipt())
+    b = ledger.add_transaction(draft(ledger), evidence_file=receipt("b.jpg", b"receipt-2"))
+    with pytest.raises(LedgerError):
+        ledger.attach_evidence(a, receipt("c.jpg", b"receipt-2"), replace=True)
+    ev = ledger.transaction(a).evidence
+    assert ev is not None and ledger.evidence_path(ev).exists()
+    assert ledger.transaction(b).evidence is not None
+
+
+def test_delete_transaction_moves_evidence_aside(ledger, receipt):
+    tx_id = ledger.add_transaction(draft(ledger), evidence_file=receipt())
+    stored = ledger.evidence_path(ledger.transaction(tx_id).evidence)
+    ledger.delete_transaction(tx_id)
+    assert not stored.exists()
+    assert ledger.transactions(2026) == []
+    # 退避後は同じファイルを別の取引に付け直せる
+    ledger.add_transaction(draft(ledger), evidence_file=receipt())
+
+
+def test_update_changes_year(ledger):
+    tx_id = ledger.add_transaction(draft(ledger))
+    d = draft(ledger, tx_date=date(2027, 1, 5))
+    ledger.update_transaction(tx_id, d)
+    assert ledger.transactions(2026) == []
+    assert [t.id for t in ledger.transactions(2027)] == [tx_id]
+    assert 2027 in ledger.years()
+
+
+def test_totals(ledger, receipt):
+    ledger.add_transaction(draft(ledger, "sales", amount=100_000))
+    ledger.add_transaction(draft(ledger, "communication", amount=8_000, business_ratio=50))
+    ledger.add_transaction(draft(ledger, amount=2_000), evidence_file=receipt())
+    t = ledger.totals(2026)
+    assert t == {"income": 100_000, "expense": 6_000, "count": 3, "missing_evidence": 2}
+
+
+def test_custom_account_sorted_before_misc(ledger):
+    a = ledger.add_account("研修費", Category.EXPENSE)
+    names = [x.name for x in ledger.accounts()]
+    assert names.index("研修費") == names.index("雑費") - 1
+    with pytest.raises(LedgerError):
+        ledger.add_account("研修費", Category.EXPENSE)
+    assert a.is_system is False
+
+
+def test_reopen_keeps_data(tmp_path):
+    lg = Ledger(tmp_path)
+    tx_id = lg.add_transaction(draft(lg))
+    lg.close()
+    lg2 = Ledger(tmp_path)
+    assert lg2.transaction(tx_id).amount == 1100
+    assert len(lg2.accounts()) == 22
+    lg2.close()

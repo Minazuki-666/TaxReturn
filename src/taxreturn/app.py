@@ -1,0 +1,53 @@
+"""アプリの起動。"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+
+def default_data_dir() -> Path:
+    from PySide6.QtCore import QStandardPaths
+
+    base = QStandardPaths.writableLocation(QStandardPaths.AppDataLocation)
+    return Path(base)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="taxreturn", description="白色申告ソフト")
+    parser.add_argument(
+        "--data-dir",
+        type=Path,
+        default=os.environ.get("TAXRETURN_DATA_DIR"),
+        help="帳簿データの保存先（既定: OS の標準のアプリデータフォルダ）",
+    )
+    args = parser.parse_args(argv)
+
+    from PySide6.QtWidgets import QApplication, QMessageBox
+
+    from taxreturn.core.ledger import Ledger, LedgerError
+    from taxreturn.ui.main_window import MainWindow
+
+    app = QApplication(sys.argv[:1])
+    app.setApplicationName("TaxReturn")
+    app.setOrganizationName("TaxReturn")
+
+    data_dir = args.data_dir or default_data_dir()
+    try:
+        ledger = Ledger(data_dir)
+    except LedgerError as e:
+        QMessageBox.critical(None, "起動できません", str(e))
+        return 1
+
+    window = MainWindow(ledger)
+    window.show()
+    try:
+        return app.exec()
+    finally:
+        ledger.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
