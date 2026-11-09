@@ -10,7 +10,7 @@ from taxreturn.core.accounts import Kind
 from taxreturn.core.ledger import Ledger, SalarySlip
 from taxreturn.ui import transaction_dialog as td
 from taxreturn.ui.main_window import MainWindow
-from taxreturn.ui.return_page import SalarySlipDialog
+from taxreturn.ui.salary_slip_dialog import SalarySlipDialog
 from taxreturn.ui.transaction_dialog import TransactionDialog
 from test_ui_reader import receipt  # noqa: F401
 
@@ -48,7 +48,7 @@ def income_dialog(qtbot, ledger, cp="塾", desc="アルバイト代", amount=50_
     dlg.kind_segment.set_value(Kind.INCOME)
     dlg.counterparty_edit.setText(cp)
     dlg.total_spin.setValue(amount)
-    dlg.rows[0].description_edit.setText(desc)
+    dlg.lines.rows[0].description_edit.setText(desc)
     return dlg
 
 
@@ -83,7 +83,7 @@ def test_saving_salary_like_income_asks(qtbot, ledger, monkeypatch):
     dlg2 = TransactionDialog(ledger, ledger.transaction(dlg.saved_id))
     qtbot.addWidget(dlg2)
     dlg2.total_spin.setValue(60_000)
-    dlg2.rows[0].amount_spin.setValue(60_000)
+    dlg2.lines.rows[0].amount_spin.setValue(60_000)
     dlg2._save()
     assert ledger.transaction(dlg.saved_id).total == 60_000
 

@@ -73,7 +73,7 @@ def test_read_fills_multi_item_draft_and_saves(qtbot, ledger, receipt):
     assert dlg.counterparty_edit.text() == "Amazon"
     assert dlg.total_spin.value() == 8427
     assert [(r.account_combo.currentText(), r.description_edit.text(), r.amount_spin.value())
-            for r in dlg.rows] == [("消耗品費", "プロテインシェイカー", 840), ("新聞図書費", "統計学の教科書", 7587)]
+            for r in dlg.lines.rows] == [("消耗品費", "プロテインシェイカー", 840), ("新聞図書費", "統計学の教科書", 7587)]
     assert dlg.read_status.property("tone") == "ok" and "確認" in dlg.read_status.text()
     # 保存は利用者が押したときだけ
     assert ledger.transactions(2026) == []
@@ -84,11 +84,11 @@ def test_read_fills_multi_item_draft_and_saves(qtbot, ledger, receipt):
 
 def test_read_replaces_previous_lines_and_shows_notes(qtbot, ledger, receipt):
     dlg = open_dialog(qtbot, ledger, FakeReader(amazon(ledger, ["合計を調整しました"])), receipt)
-    dlg.add_line()
-    dlg.add_line()
+    dlg.lines.add_line()
+    dlg.lines.add_line()
     dlg.read_evidence()
     qtbot.waitUntil(lambda: not dlg.reading, timeout=3000)
-    assert len(dlg.rows) == 2
+    assert len(dlg.lines.rows) == 2
     assert dlg.read_status.property("tone") == "warn" and "合計を調整しました" in dlg.read_status.text()
 
 
@@ -99,8 +99,8 @@ def test_read_single_item_income(qtbot, ledger, receipt):
     dlg.read_evidence()
     qtbot.waitUntil(lambda: not dlg.reading, timeout=3000)
     assert dlg.kind() is Kind.INCOME
-    assert len(dlg.rows) == 1 and dlg.rows[0].account_combo.currentText() == "研究奨励費"
-    assert dlg.rows[0].amount_spin.value() == 200_000
+    assert len(dlg.lines.rows) == 1 and dlg.lines.rows[0].account_combo.currentText() == "研究奨励費"
+    assert dlg.lines.rows[0].amount_spin.value() == 200_000
 
 
 def test_read_error_keeps_input(qtbot, ledger, receipt):
