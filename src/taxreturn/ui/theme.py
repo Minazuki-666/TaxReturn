@@ -109,6 +109,18 @@ def is_dark(app: QApplication) -> bool:
     return scheme is not None and scheme() == Qt.ColorScheme.Dark
 
 
+THEMES = (("system", "OS の設定に合わせる"), ("light", "ライト"), ("dark", "ダーク"))
+
+
+def dark_for(choice: str | None, app: QApplication) -> bool:
+    """設定の値（system / light / dark）からダークにするかを決める。"""
+    if choice == "dark":
+        return True
+    if choice == "light":
+        return False
+    return is_dark(app)
+
+
 def stylesheet(t: Tokens) -> str:
     return f"""
 * {{ outline: none; }}
@@ -223,6 +235,10 @@ QMenuBar {{ background: {t.surface}; border-bottom: 1px solid {t.border}; }}
 QMenuBar::item {{ padding: 6px 10px; background: transparent; }}
 QMenuBar::item:selected {{ background: {t.surface_alt}; border-radius: 6px; }}
 QMessageBox {{ background: {t.surface}; }}
+QCheckBox {{ spacing: 8px; }}
+QCheckBox::indicator {{ width: 16px; height: 16px; border: 1.5px solid {t.muted}; border-radius: 4px;
+    background: {t.surface}; }}
+QCheckBox::indicator:checked {{ background: {t.primary}; border-color: {t.primary}; }}
 """
 
 
@@ -248,6 +264,8 @@ def apply(app: QApplication, dark: bool | None = None) -> Tokens:
     pal.setColor(QPalette.Text, QColor(t.text))
     pal.setColor(QPalette.WindowText, QColor(t.text))
     pal.setColor(QPalette.ButtonText, QColor(t.text))
+    pal.setColor(QPalette.Link, QColor(t.primary))
+    pal.setColor(QPalette.LinkVisited, QColor(t.primary))
     pal.setColor(QPalette.Button, QColor(t.surface))
     pal.setColor(QPalette.Highlight, QColor(t.primary))
     pal.setColor(QPalette.HighlightedText, QColor(t.on_primary))

@@ -165,12 +165,16 @@ class TransactionDialog(QDialog):
     """取引1件を入力する。保存を押すとその場で帳簿に保存し、失敗したら閉じずにエラーを出す。"""
 
     def __init__(self, ledger: Ledger, tx: Transaction | None = None, parent: QWidget | None = None,
-                 default_year: int | None = None, reader_factory: ReaderFactory | None = None):
+                 default_year: int | None = None, reader_factory: ReaderFactory | None = None,
+                 auto_read: bool | None = None):
         super().__init__(parent)
         self.ledger = ledger
         self.tx = tx
         # 証憑の読み取りの仕組み（テストでは差し替える）
         self.reader_factory = reader_factory or (lambda: receipt_reader.default_reader(ledger.data_dir))
+        # 証憑を入れたらすぐ読み取るか（設定画面で選ぶ）
+        self.auto_read = (bool(receipt_reader.load_config(ledger.data_dir).get("auto_read"))
+                          if auto_read is None else auto_read)
         # 親を持たせない：読み取り中にダイアログを閉じても、別スレッドからの通知先が消えないように
         self._read_signals = _ReadSignals()
         self._read_signals.done.connect(self._on_read_done)
@@ -261,7 +265,7 @@ class TransactionDialog(QDialog):
         self.remove_evidence_btn.clicked.connect(self._remove_evidence)
         self.read_button = button("✨ 読み取って入力", "primary",
                                   tooltip="証憑の写真・PDF から取引日・取引先・金額・明細を読み取り、下書きとして入れます")
-        self.read_button.clicked.connect(self.read_evidence)
+        self.read_button.clicked.connect(lambda: self.read_evidence())
         self.drop_zone.trailing.addWidget(self.read_button)
         self.drop_zone.trailing.addWidget(self.remove_evidence_btn)
         self.read_status = label("", "statusChip")
@@ -466,8 +470,11 @@ class TransactionDialog(QDialog):
         repolish(self.read_status)
         self.read_status.setVisible(bool(text))
 
-    def read_evidence(self) -> None:
-        """証憑を別スレッドで読み取り、終わったら下書きとして入力欄に入れる。"""
+    def read_evidence(self, quiet_if_unset: bool = False) -> None:
+        """証憑を別スレッドで読み取り、終わったら下書きとして入力欄に入れる。
+
+        quiet_if_unset: 自動読み取りのとき、AI が未設定なら何も言わずにやめる。
+        """
         path = self.evidence_file()
         if path is None or self.reading:
             return
@@ -477,6 +484,8 @@ class TransactionDialog(QDialog):
             self._show_read_status(f"読み取りの準備に失敗しました：{e}", "warn")
             return
         if reader is None:
+            if quiet_if_unset:
+                return
             self._show_read_status(
                 "読み取りには AI の API キーが必要です。左下の「設定」で使う AI とキーを登録してください。", "warn")
             return
@@ -542,6 +551,8 @@ class TransactionDialog(QDialog):
     def set_evidence_file(self, path: Path) -> None:
         self._evidence_change = path
         self._update_evidence()
+        if self.auto_read:
+            self.read_evidence(quiet_if_unset=True)
 
     def _remove_evidence(self) -> None:
         if isinstance(self._evidence_change, Path):

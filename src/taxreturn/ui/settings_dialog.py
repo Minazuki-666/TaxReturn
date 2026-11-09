@@ -1,23 +1,43 @@
-"""設定：証憑の読み取りに使う AI の提供元・API キー・モデル。"""
+"""設定：証憑の読み取り（AI の提供元・API キー・モデル）、表示、データの保存先とバックアップ。"""
 
 from __future__ import annotations
 
+from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtWidgets import QComboBox, QDialog, QHBoxLayout, QLineEdit, QVBoxLayout, QWidget
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QApplication,
+    QCheckBox,
+    QComboBox,
+    QDialog,
+    QFileDialog,
+    QHBoxLayout,
+    QLineEdit,
+    QMessageBox,
+    QScrollArea,
+    QVBoxLayout,
+    QWidget,
+)
 
+from taxreturn.core import backup
 from taxreturn.core import receipt_reader as rr
+from taxreturn.core.ledger import Ledger
+from taxreturn.ui import app_settings, theme
 from taxreturn.ui.widgets import button, label
 
 
 class SettingsDialog(QDialog):
     """提供元を切り替えると、その提供元のキー・モデル・URL を表示する（入力途中の値は提供元ごとに保つ）。"""
 
-    def __init__(self, data_dir: Path, parent: QWidget | None = None):
+    def __init__(self, data_dir: Path, parent: QWidget | None = None, ledger: Ledger | None = None):
         super().__init__(parent)
         self.data_dir = Path(data_dir)
+        self.ledger = ledger
         self.setWindowTitle("設定")
-        self.setMinimumWidth(580)
+        self.setMinimumWidth(600)
+        cfg = rr.load_config(self.data_dir)
         # 提供元ごとの入力値（保存前の編集も含む）
         self.values = {pid: rr.provider_settings(self.data_dir, pid) for pid in rr.PROVIDERS}
         self._shown: str | None = None
@@ -47,6 +67,40 @@ class SettingsDialog(QDialog):
         self.env_note = label("", "cardHint")
         self.env_note.setWordWrap(True)
 
+        self.auto_read_check = QCheckBox("証憑を入れたらすぐに読み取る（「読み取って入力」を押さなくてよい）")
+        self.auto_read_check.setChecked(bool(cfg.get("auto_read")))
+
+        self.theme_combo = QComboBox()
+        for key, name in theme.THEMES:
+            self.theme_combo.addItem(name, key)
+        self.theme_combo.setCurrentIndex(max(0, self.theme_combo.findData(cfg.get("theme") or "system")))
+
+        self.data_dir_label = label(str(self.data_dir), "cardHint")
+        self.data_dir_label.setWordWrap(True)
+        self.data_dir_label.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        open_dir = button("開く", "ghost")
+        open_dir.clicked.connect(lambda: QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.data_dir))))
+        change_dir = button("保存先を変更…", "ghost")
+        change_dir.clicked.connect(self.choose_data_dir)
+        dir_row = QHBoxLayout()
+        dir_row.addWidget(self.data_dir_label, 1)
+        dir_row.addWidget(open_dir)
+        dir_row.addWidget(change_dir)
+        self.new_dir: Path | None = None
+        self.dir_note = label("", "cardHint")
+        self.dir_note.setWordWrap(True)
+        self.dir_note.setVisible(False)
+
+        self.backup_button = button("バックアップを作成…", "ghost")
+        self.backup_button.clicked.connect(self.make_backup)
+        self.backup_button.setEnabled(ledger is not None)
+        self.backup_status = label("", "cardHint")
+        self.backup_status.setWordWrap(True)
+        self._show_last_backup(cfg.get("last_backup"))
+        backup_row = QHBoxLayout()
+        backup_row.addWidget(self.backup_button)
+        backup_row.addWidget(self.backup_status, 1)
+
         save = button("保存", "primary")
         save.clicked.connect(self._save)
         cancel = button("キャンセル", "ghost")
@@ -56,8 +110,9 @@ class SettingsDialog(QDialog):
         footer.addWidget(cancel)
         footer.addWidget(save)
 
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(26, 22, 26, 20)
+        body = QWidget()
+        lay = QVBoxLayout(body)
+        lay.setContentsMargins(26, 22, 26, 8)
         lay.setSpacing(8)
         lay.addWidget(label("設定", "pageTitle"))
         lay.addSpacing(8)
@@ -80,8 +135,37 @@ class SettingsDialog(QDialog):
         lay.addSpacing(4)
         lay.addWidget(label("モデル", "fieldLabel"))
         lay.addWidget(self.model_combo)
+        lay.addWidget(self.auto_read_check)
+
         lay.addSpacing(14)
-        lay.addLayout(footer)
+        lay.addWidget(label("表示", "sectionTitle"))
+        lay.addWidget(label("テーマ", "fieldLabel"))
+        lay.addWidget(self.theme_combo)
+
+        lay.addSpacing(14)
+        lay.addWidget(label("データ", "sectionTitle"))
+        dir_hint = label(
+            "帳簿と証憑はこのフォルダに保存されます。帳簿や領収書は申告後も5〜7年の保存が必要な場合があるため、"
+            "ときどきバックアップを作成して別の場所（USB メモリやクラウド）に保管してください。", "cardHint")
+        dir_hint.setWordWrap(True)
+        lay.addWidget(dir_hint)
+        lay.addWidget(label("保存先", "fieldLabel"))
+        lay.addLayout(dir_row)
+        lay.addWidget(self.dir_note)
+        lay.addWidget(label("バックアップ", "fieldLabel"))
+        lay.addLayout(backup_row)
+        lay.addStretch(1)
+
+        scroll = QScrollArea()
+        scroll.setWidgetResizable(True)
+        scroll.setFrameShape(QScrollArea.NoFrame)
+        scroll.setWidget(body)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        outer.addWidget(scroll, 1)
+        footer.setContentsMargins(26, 8, 26, 20)
+        outer.addLayout(footer)
+        self.resize(640, 760)
 
         self.provider_combo.currentIndexChanged.connect(lambda _i: self._show_provider(self.provider()))
         self.provider_combo.setCurrentIndex(self.provider_combo.findData(rr.provider_id(self.data_dir)))
@@ -131,10 +215,59 @@ class SettingsDialog(QDialog):
         self.env_note.setText(f"環境変数 {p.env} が設定されているため、そちらが優先されます。" if env else "")
         self.env_note.setVisible(bool(env))
 
+    # ------------------------------------------------------------ データ
+    def _show_last_backup(self, stamp: str | None) -> None:
+        if stamp:
+            self.backup_status.setText(f"前回のバックアップ：{stamp}")
+        else:
+            self.backup_status.setText("まだバックアップを作成していません。")
+
+    def make_backup(self, dest: Path | None = None) -> backup.BackupResult | None:
+        if self.ledger is None:
+            return None
+        if dest is None:
+            name, _ = QFileDialog.getSaveFileName(
+                self, "バックアップの保存先", str(Path.home() / backup.default_name()), "ZIP (*.zip)")
+            if not name:
+                return None
+            dest = Path(name)
+        try:
+            result = backup.create_backup(self.ledger, dest)
+        except (OSError, ValueError) as e:
+            QMessageBox.warning(self, "バックアップできませんでした", str(e))
+            return None
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+        rr.save_config(self.data_dir, last_backup=stamp)
+        self._show_last_backup(f"{stamp}（{result.files} ファイル、{result.size / 1_000_000:.1f} MB）")
+        return result
+
+    def choose_data_dir(self, path: Path | None = None) -> None:
+        if path is None:
+            name = QFileDialog.getExistingDirectory(self, "データの保存先", str(self.data_dir))
+            if not name:
+                return
+            path = Path(name)
+        self.new_dir = path
+        has_data = (path / Ledger.DB_NAME).exists()
+        self.dir_note.setText(
+            f"保存すると、次に起動したときから「{path}」を使います。"
+            + ("このフォルダの帳簿を開きます。" if has_data else
+               "このフォルダは空なので新しい帳簿になります。今のデータを移すには、"
+               "バックアップを作成してこのフォルダに展開してください。"))
+        self.dir_note.setVisible(True)
+
     def _save(self) -> None:
         self._keep_inputs()
         current = self.provider()
         for pid, v in self.values.items():
             rr.save_provider(self.data_dir, pid, api_key=v.get("api_key"), model=v.get("model"),
                              base_url=v.get("base_url"), select=pid == current)
+        choice = self.theme_combo.currentData()
+        rr.save_config(self.data_dir, auto_read=True if self.auto_read_check.isChecked() else None,
+                       theme=None if choice == "system" else choice)
+        app = QApplication.instance()
+        if app is not None:
+            theme.apply(app, theme.dark_for(choice, app))
+        if self.new_dir is not None and self.new_dir != self.data_dir:
+            app_settings.set_saved_data_dir(self.new_dir)
         self.accept()
