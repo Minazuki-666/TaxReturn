@@ -75,3 +75,33 @@ DEFAULT_ACCOUNTS: tuple[AccountSeed, ...] = (
     # 10万円以上の備品など。取引としては記録するが経費には入れず、固定資産台帳で償却する
     AccountSeed("fixed_asset", "固定資産の購入", Category.ASSET),
 )
+
+# 研究奨励費（JST SPRING・大学のフェローシップなど）を受ける人向けの科目。v5 で追加した。
+# 並び順は既存の科目のあいだに入るよう明示する（売上=10、福利厚生費=210、雑費=220）。
+RESEARCH_ACCOUNTS: tuple[tuple[AccountSeed, float], ...] = (
+    (AccountSeed("stipend", "研究奨励費", Category.INCOME), 5),
+    (AccountSeed("tuition", "授業料", Category.EXPENSE), 211),
+    (AccountSeed("books", "新聞図書費", Category.EXPENSE), 212),
+    (AccountSeed("conference", "学会・研修費", Category.EXPENSE), 213),
+)
+RESEARCH_CODES = frozenset(a.code for a, _ in RESEARCH_ACCOUNTS)
+
+# 事業所得でしか使わない科目。雑所得の年分では入力の候補から外す
+BUSINESS_ONLY = frozenset({"household", "purchases", "wages", "outsourcing", "bad_debts"})
+
+
+class IncomeType(str, Enum):
+    """その年分の帳簿の所得区分。計算（収入 − 必要経費）は同じで、記入先だけが変わる。"""
+
+    BUSINESS = "business"  # 事業所得（収支内訳書）
+    MISC_BUSINESS = "misc_business"  # 雑所得（業務）：確定申告書 キ欄・⑧
+    MISC_OTHER = "misc_other"  # 雑所得（その他）：確定申告書 ク欄・⑨
+
+    @property
+    def label(self) -> str:
+        return {"business": "事業所得", "misc_business": "雑所得（業務）",
+                "misc_other": "雑所得（その他）"}[self.value]
+
+    @property
+    def is_misc(self) -> bool:
+        return self is not IncomeType.BUSINESS

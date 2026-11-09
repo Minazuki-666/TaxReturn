@@ -32,9 +32,17 @@ from datetime import date, datetime
 from pathlib import Path
 
 from taxreturn.core import depreciation as dep
-from taxreturn.core.accounts import DEFAULT_ACCOUNTS, Category, Kind
+from taxreturn.core.accounts import (
+    BUSINESS_ONLY,
+    DEFAULT_ACCOUNTS,
+    RESEARCH_ACCOUNTS,
+    RESEARCH_CODES,
+    Category,
+    IncomeType,
+    Kind,
+)
 
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 
 _SCHEMA_V1 = """
 CREATE TABLE accounts (
@@ -164,6 +172,27 @@ CREATE TABLE year_settings (
 """
 
 
+# v5: 研究奨励費を受ける人向け。年分ごとの所得区分、源泉徴収票（給与）、研究向けの科目
+_MIGRATE_V4_TO_V5 = """
+ALTER TABLE year_settings ADD COLUMN income_type TEXT NOT NULL DEFAULT 'misc_other'
+    CHECK (income_type IN ('business', 'misc_business', 'misc_other'));
+CREATE TABLE salary_slips (
+    id                INTEGER PRIMARY KEY,
+    year              INTEGER NOT NULL,
+    payer             TEXT    NOT NULL,                                      -- 支払者
+    payment           INTEGER NOT NULL CHECK (payment >= 0),                 -- 支払金額
+    withholding       INTEGER NOT NULL DEFAULT 0 CHECK (withholding >= 0),   -- 源泉徴収税額
+    social_insurance  INTEGER NOT NULL DEFAULT 0 CHECK (social_insurance >= 0),  -- 社会保険料等の金額
+    memo              TEXT    NOT NULL DEFAULT '',
+    created_at        TEXT    NOT NULL,
+    updated_at        TEXT    NOT NULL
+);
+CREATE INDEX idx_salary_year ON salary_slips(year);
+"""
+
+DEFAULT_INCOME_TYPE = IncomeType.MISC_OTHER
+
+
 @dataclass
 class YearSettings:
     """年ごとに手で入れる値。"""
@@ -172,6 +201,20 @@ class YearSettings:
     opening_inventory: int = 0
     closing_inventory: int = 0
     family_deduction: int = 0
+    income_type: IncomeType = DEFAULT_INCOME_TYPE
+
+
+@dataclass(frozen=True)
+class SalarySlip:
+    """給与所得の源泉徴収票1枚（TA・RA・アルバイトなど、勤務先ごと）。"""
+
+    id: int | None
+    year: int
+    payer: str
+    payment: int  # 支払金額
+    withholding: int = 0  # 源泉徴収税額
+    social_insurance: int = 0  # 社会保険料等の金額
+    memo: str = ""
 
 
 class LedgerError(Exception):
@@ -405,6 +448,7 @@ class Ledger:
                         (a.code, a.name, a.category.value, int(a.auto_only), (i + 1) * 10)
                         for i, a in enumerate(DEFAULT_ACCOUNTS)
                         if a.category is not Category.ASSET  # v1 の制約にない区分は v3 で足す
+                        and a.code not in RESEARCH_CODES
                     ],
                 )
                 self.conn.execute("PRAGMA user_version = 1")
@@ -415,15 +459,28 @@ class Ledger:
             self.conn.executescript("BEGIN;" + _MIGRATE_V2_TO_V3 + "PRAGMA user_version = 3; COMMIT;")
         if version < 4:
             self.conn.executescript("BEGIN;" + _MIGRATE_V3_TO_V4 + "PRAGMA user_version = 4; COMMIT;")
+        if version < 5:
+            seeds = "".join(
+                "INSERT OR IGNORE INTO accounts (code, name, category, auto_only, is_system, sort_order)"
+                f" VALUES ('{a.code}', '{a.name}', '{a.category.value}', 0, 1, {order});"
+                for a, order in RESEARCH_ACCOUNTS
+            )
+            self.conn.executescript(
+                "BEGIN;" + _MIGRATE_V4_TO_V5 + seeds + "PRAGMA user_version = 5; COMMIT;"
+            )
 
     # ---------------------------------------------------------------- accounts
-    def accounts(self, kind: Kind | None = None, *, include_auto: bool = True) -> list[Account]:
+    def accounts(self, kind: Kind | None = None, *, include_auto: bool = True,
+                 income_type: IncomeType | None = None) -> list[Account]:
+        """科目の一覧。income_type に雑所得を渡すと、事業でしか使わない科目（仕入・給料賃金など）を外す。"""
         rows = self.conn.execute("SELECT * FROM accounts ORDER BY sort_order, id").fetchall()
         result = [self._account(r) for r in rows]
         if kind is not None:
             result = [a for a in result if kind.allows(a.category)]
         if not include_auto:
             result = [a for a in result if not a.auto_only]
+        if income_type is not None and IncomeType(income_type).is_misc:
+            result = [a for a in result if a.code not in BUSINESS_ONLY]
         return result
 
     def account(self, account_id: int) -> Account:
@@ -475,7 +532,9 @@ class Ledger:
     # ------------------------------------------------------------ transactions
     def years(self) -> list[int]:
         """取引のある年分と今年を、新しい順に返す。"""
-        rows = self.conn.execute("SELECT DISTINCT year FROM transactions").fetchall()
+        rows = self.conn.execute(
+            "SELECT DISTINCT year FROM transactions UNION SELECT DISTINCT year FROM salary_slips"
+        ).fetchall()
         years = {r[0] for r in rows} | {date.today().year}
         return sorted(years, reverse=True)
 
@@ -717,15 +776,17 @@ class Ledger:
 
     # ---------------------------------------------------------- year settings
     def year_settings(self, year: int) -> YearSettings:
-        """年ごとの入力値。未入力なら、期首棚卸高に前年の期末棚卸高を入れて返す。"""
+        """年ごとの入力値。未入力なら、期首棚卸高に前年の期末棚卸高を、所得区分に前年の区分を入れて返す。"""
         row = self.conn.execute("SELECT * FROM year_settings WHERE year = ?", (year,)).fetchone()
         if row is not None:
             return YearSettings(row["year"], row["opening_inventory"], row["closing_inventory"],
-                                row["family_deduction"])
+                                row["family_deduction"], IncomeType(row["income_type"]))
         prev = self.conn.execute(
-            "SELECT closing_inventory FROM year_settings WHERE year = ?", (year - 1,)
+            "SELECT closing_inventory, income_type FROM year_settings WHERE year = ?", (year - 1,)
         ).fetchone()
-        return YearSettings(year, opening_inventory=prev[0] if prev else 0)
+        if prev is None:
+            return YearSettings(year)
+        return YearSettings(year, opening_inventory=prev[0], income_type=IncomeType(prev[1]))
 
     def save_year_settings(self, s: YearSettings) -> None:
         for name in ("opening_inventory", "closing_inventory", "family_deduction"):
@@ -734,12 +795,71 @@ class Ledger:
         with self.conn:
             self.conn.execute(
                 "INSERT INTO year_settings (year, opening_inventory, closing_inventory,"
-                " family_deduction, updated_at) VALUES (?, ?, ?, ?, ?)"
+                " family_deduction, income_type, updated_at) VALUES (?, ?, ?, ?, ?, ?)"
                 " ON CONFLICT(year) DO UPDATE SET opening_inventory = excluded.opening_inventory,"
                 " closing_inventory = excluded.closing_inventory,"
-                " family_deduction = excluded.family_deduction, updated_at = excluded.updated_at",
-                (s.year, s.opening_inventory, s.closing_inventory, s.family_deduction, _now()),
+                " family_deduction = excluded.family_deduction,"
+                " income_type = excluded.income_type, updated_at = excluded.updated_at",
+                (s.year, s.opening_inventory, s.closing_inventory, s.family_deduction,
+                 IncomeType(s.income_type).value, _now()),
             )
+
+    def set_income_type(self, year: int, income_type: IncomeType) -> None:
+        s = self.year_settings(year)
+        s.income_type = income_type
+        self.save_year_settings(s)
+
+    # ---------------------------------------------------------- salary slips
+    def salary_slips(self, year: int) -> list[SalarySlip]:
+        rows = self.conn.execute(
+            "SELECT * FROM salary_slips WHERE year = ? ORDER BY payment DESC, id", (year,)
+        ).fetchall()
+        return [SalarySlip(r["id"], r["year"], r["payer"], r["payment"], r["withholding"],
+                           r["social_insurance"], r["memo"]) for r in rows]
+
+    def salary_slip(self, slip_id: int) -> SalarySlip:
+        for_year = self.conn.execute("SELECT year FROM salary_slips WHERE id = ?", (slip_id,)).fetchone()
+        if for_year is None:
+            raise LedgerError("源泉徴収票が見つかりません。")
+        return next(s for s in self.salary_slips(for_year[0]) if s.id == slip_id)
+
+    @staticmethod
+    def _check_slip(s: SalarySlip) -> None:
+        if not s.payer.strip():
+            raise LedgerError("支払者（勤務先）を入力してください。")
+        if min(s.payment, s.withholding, s.social_insurance) < 0:
+            raise LedgerError("金額は0円以上で入力してください。")
+        if s.payment <= 0:
+            raise LedgerError("支払金額を入力してください。")
+        if s.withholding > s.payment or s.social_insurance > s.payment:
+            raise LedgerError("源泉徴収税額・社会保険料等の金額が支払金額を超えています。")
+
+    def add_salary_slip(self, s: SalarySlip) -> int:
+        self._check_slip(s)
+        now = _now()
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO salary_slips (year, payer, payment, withholding, social_insurance, memo,"
+                " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (s.year, s.payer.strip(), s.payment, s.withholding, s.social_insurance, s.memo, now, now),
+            )
+        return cur.lastrowid
+
+    def update_salary_slip(self, s: SalarySlip) -> None:
+        if s.id is None:
+            raise LedgerError("更新する源泉徴収票が指定されていません。")
+        self._check_slip(s)
+        with self.conn:
+            self.conn.execute(
+                "UPDATE salary_slips SET year = ?, payer = ?, payment = ?, withholding = ?,"
+                " social_insurance = ?, memo = ?, updated_at = ? WHERE id = ?",
+                (s.year, s.payer.strip(), s.payment, s.withholding, s.social_insurance, s.memo,
+                 _now(), s.id),
+            )
+
+    def delete_salary_slip(self, slip_id: int) -> None:
+        with self.conn:
+            self.conn.execute("DELETE FROM salary_slips WHERE id = ?", (slip_id,))
 
     # ---------------------------------------------------------------- assets
     def assets(self, year: int | None = None) -> list[FixedAsset]:

@@ -35,7 +35,7 @@ def draft(ledger, code="supplies", amount=1100, **kw):
 
 def test_default_accounts_follow_form_order(ledger):
     names = [a.name for a in ledger.accounts()]
-    assert names[0] == "売上（収入）金額"
+    assert names[:2] == ["研究奨励費", "売上（収入）金額"]
     assert names[-2] == "雑費"
     assert names[-1] == "固定資産の購入"
     assert "減価償却費" in names
@@ -170,7 +170,7 @@ def test_reopen_keeps_data(tmp_path):
     lg.close()
     lg2 = Ledger(tmp_path)
     assert lg2.transaction(tx_id).total == 1100
-    assert len(lg2.accounts()) == 23
+    assert len(lg2.accounts()) == 27
     lg2.close()
 
 
@@ -265,6 +265,6 @@ def test_migrates_v1_database(tmp_path):
     ]
     assert tx.evidence is not None and tx.evidence.sha256 == "abc"
     assert lg.conn.execute("PRAGMA foreign_key_check").fetchall() == []
-    assert lg.conn.execute("PRAGMA user_version").fetchone()[0] == 4
+    assert lg.conn.execute("PRAGMA user_version").fetchone()[0] == 5
     assert "固定資産の購入" in [a.name for a in lg.accounts()]
     lg.close()

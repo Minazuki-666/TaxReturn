@@ -65,9 +65,10 @@ class LineRow(QWidget):
     changed = Signal()
     remove_requested = Signal(object)
 
-    def __init__(self, ledger: Ledger, kind: Kind):
+    def __init__(self, ledger: Ledger, kind: Kind, year: int | None = None):
         super().__init__()
         self.ledger = ledger
+        self.year = year
         self.account_combo = QComboBox()
         self.account_combo.setFixedWidth(W_ACCOUNT)
         self.description_edit = QLineEdit(placeholderText="品名・内容（例：コピー用紙 A4 500枚）")
@@ -99,14 +100,28 @@ class LineRow(QWidget):
         self.account_combo.currentIndexChanged.connect(lambda _: self.changed.emit())
         self._on_change()
 
-    def reload_accounts(self, kind: Kind) -> None:
+    def reload_accounts(self, kind: Kind, year: int | None = None) -> None:
+        """科目の候補を入れ直す。雑所得の年分では、事業でしか使わない科目を候補から外す。"""
+        if year is not None:
+            self.year = year
+        income_type = self.ledger.year_settings(self.year).income_type if self.year else None
         current = self.account_combo.currentData()
+        self.account_combo.blockSignals(True)
         self.account_combo.clear()
-        for a in self.ledger.accounts(kind, include_auto=False):
+        for a in self.ledger.accounts(kind, include_auto=False, income_type=income_type):
             self.account_combo.addItem(a.name, a.id)
-        idx = self.account_combo.findData(current)
-        if idx >= 0:
-            self.account_combo.setCurrentIndex(idx)
+        self.account_combo.blockSignals(False)
+        if current is not None and kind.allows(self.ledger.account(current).category):
+            self.select_account(current)
+        self.changed.emit()
+
+    def select_account(self, account_id: int) -> None:
+        """科目を選ぶ。候補から外した科目（以前に入力したもの）なら候補に足して選ぶ。"""
+        idx = self.account_combo.findData(account_id)
+        if idx < 0:
+            self.account_combo.addItem(self.ledger.account(account_id).name, account_id)
+            idx = self.account_combo.count() - 1
+        self.account_combo.setCurrentIndex(idx)
 
     def set_single(self, single: bool) -> None:
         """明細が1行だけのときは、金額欄と削除ボタンを隠す（金額＝証憑の合計）。"""
@@ -261,6 +276,7 @@ class TransactionDialog(QDialog):
         layout.addLayout(footer)
 
         self.kind_segment.changed.connect(lambda _: self._reload_accounts())
+        self.date_edit.dateChanged.connect(self._on_date_changed)
         self.total_spin.valueChanged.connect(self._on_total_changed)
 
         self._load(tx, default_year)
@@ -285,7 +301,7 @@ class TransactionDialog(QDialog):
             self.total_spin.blockSignals(False)
             for ln in tx.lines:
                 row = self.add_line()
-                row.account_combo.setCurrentIndex(row.account_combo.findData(ln.account.id))
+                row.select_account(ln.account.id)
                 row.description_edit.setText(ln.description)
                 row.amount_spin.setValue(ln.amount)
                 row.ratio_spin.setValue(ln.business_ratio)
@@ -295,13 +311,17 @@ class TransactionDialog(QDialog):
     def kind(self) -> Kind:
         return self.kind_segment.value()
 
+    def _on_date_changed(self, d) -> None:
+        if self.rows and d.year() != self.rows[0].year:
+            self._reload_accounts()
+
     def _reload_accounts(self) -> None:
         for row in self.rows:
-            row.reload_accounts(self.kind())
+            row.reload_accounts(self.kind(), self.date_edit.date().year())
 
     # ----------------------------------------------------------------- lines
     def add_line(self) -> LineRow:
-        row = LineRow(self.ledger, self.kind())
+        row = LineRow(self.ledger, self.kind(), self.date_edit.date().year())
         if self.rows:
             # 残りの金額を新しい行に入れておく
             row.amount_spin.setValue(max(self.total_spin.value() - self._line_sum(), 0))

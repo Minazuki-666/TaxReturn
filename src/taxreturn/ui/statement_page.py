@@ -30,13 +30,17 @@ from taxreturn.ui.widgets import Card, button, label, yen
 
 def write_pdf(st: statement.Statement, path: Path | str) -> None:
     """A4 横で PDF にする。"""
+    html_to_pdf(to_html(st), f"{st.year}年分 収支内訳書（一般用）記入値", path)
+
+
+def html_to_pdf(html: str, title: str, path: Path | str) -> None:
     writer = QPdfWriter(str(path))
     writer.setPageLayout(QPageLayout(QPageSize(QPageSize.A4), QPageLayout.Landscape,
                                      QMarginsF(12, 12, 12, 12), QPageLayout.Millimeter))
     writer.setResolution(144)
-    writer.setTitle(f"{st.year}年分 収支内訳書（一般用）記入値")
+    writer.setTitle(title)
     doc = QTextDocument()
-    doc.setHtml(to_html(st))
+    doc.setHtml(html)
     rect = writer.pageLayout().paintRectPixels(writer.resolution())
     doc.setPageSize(QSizeF(rect.width(), rect.height()))
     doc.print_(writer)
@@ -269,7 +273,8 @@ class StatementPage(QWidget):
             return
         try:
             self.ledger.save_year_settings(YearSettings(
-                self.year, self.opening_spin.value(), self.closing_spin.value(), self.family_spin.value()))
+                self.year, self.opening_spin.value(), self.closing_spin.value(), self.family_spin.value(),
+                self.ledger.year_settings(self.year).income_type))
         except LedgerError as e:
             QMessageBox.warning(self, "保存できません", str(e))
             return
