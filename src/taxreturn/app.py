@@ -28,11 +28,13 @@ def main(argv: list[str] | None = None) -> int:
     from PySide6.QtWidgets import QApplication, QMessageBox
 
     from taxreturn.core.ledger import Ledger, LedgerError
+    from taxreturn.ui import theme
     from taxreturn.ui.main_window import MainWindow
 
     app = QApplication(sys.argv[:1])
     app.setApplicationName("TaxReturn")
     app.setOrganizationName("TaxReturn")
+    theme.apply(app)
 
     data_dir = args.data_dir or default_data_dir()
     try:
