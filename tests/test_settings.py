@@ -226,3 +226,38 @@ def test_cli_provider_hides_key(qtbot, ledger):
     assert dlg.model() == "" and dlg.model_combo.count() == 4
     dlg.provider_combo.setCurrentIndex(dlg.provider_combo.findData("anthropic"))
     assert dlg.key_edit.isVisibleTo(dlg) and dlg.model() == "latest:sonnet"
+
+
+# ------------------------------------------------------------------ API キーの保存先
+def test_api_key_goes_to_os_keyring(tmp_path, os_keyring):
+    from taxreturn.core import receipt_reader as rr
+
+    rr.save_provider(tmp_path, "openai", api_key="sk-secret", model="gpt-6-luna")
+    assert os_keyring.data[("TaxReturn", "openai")] == "sk-secret"
+    assert "sk-secret" not in rr.config_path(tmp_path).read_text(encoding="utf-8")
+    assert rr.api_key(tmp_path, "openai") == "sk-secret"
+    assert rr.provider_settings(tmp_path, "openai")["model"] == "gpt-6-luna"
+    rr.save_provider(tmp_path, "openai", api_key="", model="gpt-6-luna")  # 空にすると消える
+    assert ("TaxReturn", "openai") not in os_keyring.data
+
+
+def test_plain_keys_are_migrated(tmp_path, os_keyring):
+    from taxreturn.core import receipt_reader as rr
+
+    rr.save_config(tmp_path, anthropic_api_key="sk-ant-old",
+                   providers={"gemini": {"api_key": "AIza-x", "model": "gemini-flash-latest"}})
+    assert rr.migrate_keys(tmp_path) == 2
+    text = rr.config_path(tmp_path).read_text(encoding="utf-8")
+    assert "sk-ant-old" not in text and "AIza-x" not in text
+    assert rr.api_key(tmp_path, "anthropic") == "sk-ant-old"
+    assert rr.api_key(tmp_path, "gemini") == "AIza-x"
+    assert rr.provider_settings(tmp_path, "gemini")["model"] == "gemini-flash-latest"
+    assert rr.migrate_keys(tmp_path) == 0
+
+
+def test_without_os_keyring_keys_stay_in_config(tmp_path):
+    from taxreturn.core import receipt_reader as rr
+
+    rr.save_provider(tmp_path, "openai", api_key="sk-secret")
+    assert rr.migrate_keys(tmp_path) == 0
+    assert rr.api_key(tmp_path, "openai") == "sk-secret"

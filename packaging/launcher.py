@@ -118,6 +118,18 @@ def smoke_test() -> list[str]:
         except Exception:  # noqa: BLE001
             problems.append("画面を組み立てられません:\n" + traceback.format_exc())
 
+    # API キーの保存先（Windows の資格情報マネージャー・macOS のキーチェーン）。読み書きはしない
+    if sys.platform in ("win32", "darwin"):
+        try:
+            from taxreturn.core import keystore
+
+            if not keystore.available():
+                import keyring
+
+                problems.append(f"OS の資格情報ストアを使えません: {keyring.get_keyring()!r}")
+        except Exception as e:  # noqa: BLE001
+            problems.append(f"keyring を使えません: {e!r}")
+
     # 証憑の読み取りに使う SDK と、HTTPS の証明書（OS の証明書ストアを truststore で使う）
     try:
         import anthropic

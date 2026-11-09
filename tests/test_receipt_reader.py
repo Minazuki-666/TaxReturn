@@ -409,6 +409,9 @@ def test_claude_code_reader(ledger, receipt, fake_which):
     schema = json.loads(args[args.index("--json-schema") + 1])
     assert "研究奨励費" in schema["properties"]["items"]["items"]["properties"]["account"]["enum"]
     assert args[args.index("--tools") + 1] == "Read" and "--model" not in args  # 既定（最新）を使う
+    # 読めるのは作業フォルダだけ。利用者の設定・MCP サーバーは読み込まない
+    assert args[args.index("--allowedTools") + 1] == "Read(./**)"
+    assert args[args.index("--setting-sources") + 1] == "" and "--strict-mcp-config" in args
     assert files == ["receipt.png"] and "receipt.png" in stdin and "科目一覧" in stdin
     assert not cwd.exists()  # 一時フォルダは片づける
     rr.make_reader("claude_code", None, "opus", runner=run).read(receipt, ledger.accounts())

@@ -29,7 +29,7 @@ def main(argv: list[str] | None = None) -> int:
     from PySide6.QtWidgets import QApplication, QMessageBox
 
     from taxreturn.core.ledger import Ledger, LedgerError
-    from taxreturn.core.receipt_reader import load_config
+    from taxreturn.core.receipt_reader import load_config, migrate_keys
     from taxreturn.ui import app_settings, theme
     from taxreturn.ui.main_window import MainWindow
 
@@ -45,6 +45,10 @@ def main(argv: list[str] | None = None) -> int:
         QMessageBox.critical(None, "起動できません", str(e))
         return 1
     theme.apply(app, theme.dark_for(load_config(ledger.data_dir).get("theme"), app))
+    try:
+        migrate_keys(ledger.data_dir)  # config.json に残る API キーを OS の資格情報ストアへ移す
+    except OSError:
+        pass
     try:
         ledger.rename_all_evidence()  # 古い形式の証憑の名前を、日付_取引先_金額_科目 の形に直す
     except (OSError, LedgerError):
