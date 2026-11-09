@@ -25,7 +25,7 @@ from PySide6.QtWidgets import (
 from taxreturn.core import statement
 from taxreturn.core.export import to_html, write_csv
 from taxreturn.core.ledger import Ledger, LedgerError, YearSettings
-from taxreturn.ui.widgets import Card, button, label, yen
+from taxreturn.ui.widgets import AmountLabel, Card, button, label, copy_amount, yen
 
 
 def write_pdf(st: statement.Statement, path: Path | str) -> None:
@@ -65,7 +65,7 @@ class FormLine(QFrame):
         name = label(ln.label)
         if ln.note:
             self.setToolTip(ln.note)
-        value = label(yen(ln.amount))
+        value = AmountLabel(ln.amount)
         value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         if ln.total:
             name.setStyleSheet("font-weight: 700;")
@@ -112,7 +112,17 @@ def _table(headers: list[str], rows: list[list], numeric: set[int]) -> QTableWid
         for j, v in enumerate(row):
             item = QTableWidgetItem(yen(v) if j in numeric and isinstance(v, int) else str(v))
             item.setTextAlignment((Qt.AlignRight if j in numeric else Qt.AlignLeft) | Qt.AlignVCenter)
+            if j in numeric and isinstance(v, int):
+                item.setData(Qt.UserRole, v)
+                item.setToolTip("クリックでコピー（カンマ・¥なし）")
             t.setItem(i, j, item)
+    # 金額のセルはクリックで数字だけをコピーする（e-Tax への転記用）
+    def copy_cell(i: int, j: int) -> None:
+        item = t.item(i, j)
+        if item is not None and item.data(Qt.UserRole) is not None:
+            copy_amount(item.data(Qt.UserRole), t.viewport())
+
+    t.cellClicked.connect(copy_cell)
     t.setVerticalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
     t.resizeColumnsToContents()
     # 列が多い表は横スクロールが出るので、その高さぶんも確保する
