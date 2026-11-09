@@ -62,6 +62,25 @@
 
 ## 使い方
 
+### アプリを入れる（Python は不要）
+
+[Releases](https://github.com/Minazuki-666/TaxReturn/releases) から自分の PC に合うファイルをダウンロードします。
+
+| PC | ファイル | 入れ方 |
+| --- | --- | --- |
+| Windows 10 / 11（64bit） | `TaxReturn-<版>-windows-x64.zip` | ZIP を右クリック →「すべて展開」し、中の `TaxReturn\TaxReturn.exe` を開く |
+| Mac（M1 以降の Apple シリコン） | `TaxReturn-<版>-macos-arm64.dmg` | DMG を開き、`TaxReturn` を「アプリケーション」にドラッグ |
+| Mac（Intel） | `TaxReturn-<版>-macos-x64.dmg` | 同上 |
+
+初めて開くときの注意（アプリに有料の開発者署名をしていないため、OS が確認を求めます）:
+
+- **Windows**：「Windows によって PC が保護されました」と出たら「詳細情報」→「実行」
+- **Mac**：「開けません」と出たら、システム設定 →「プライバシーとセキュリティ」の下の方にある「このまま開く」を押す（一度許可すれば次からは普通に開けます）
+
+アプリを入れ替えても帳簿データは消えません（データは下記の保存先にあり、アプリのフォルダとは別です）。起動できないときは、Windows は `%LOCALAPPDATA%\TaxReturn\crash.log`、Mac は `~/Library/Logs/TaxReturn/crash.log` にエラー内容が残ります。
+
+### Python から動かす
+
 Python 3.10 以上が必要です。
 
 ```bash
@@ -84,6 +103,22 @@ pytest
 - `src/taxreturn/core/` — 画面に依存しない帳簿ロジック（SQLite、証憑の保管、科目マスタ）
 - `src/taxreturn/ui/` — PySide6 の画面
 - `tests/` — pytest（画面のテストは pytest-qt、`QT_QPA_PLATFORM=offscreen` で動きます）
+
+### 配布用アプリを作る
+
+Windows の exe と Mac の .app は [PyInstaller](https://pyinstaller.org/) で作ります。設定は `packaging/taxreturn.spec`、入口は `packaging/launcher.py` です。作る OS の上でしか作れません（Windows 用は Windows で、Mac 用は Mac で）。
+
+```bash
+pip install . pyinstaller
+pyinstaller packaging/taxreturn.spec --noconfirm
+# Windows: dist/TaxReturn/TaxReturn.exe　Mac: dist/TaxReturn.app
+dist/TaxReturn/TaxReturn --smoke-test smoke.txt   # 同梱漏れがないかの確認（OK なら smoke.txt に OK）
+```
+
+GitHub Actions（`.github/workflows/build-apps.yml`）が Windows・Mac（Apple シリコン / Intel）の3種類を作ります。
+
+- `v0.1.0` のようなタグを push すると、Releases に ZIP / DMG を載せます（`pyproject.toml` の version も合わせて上げてください）
+- PR や手動実行（Actions →「build-apps」→「Run workflow」）では、実行結果の Artifacts からダウンロードできます
 
 ## 注意
 
