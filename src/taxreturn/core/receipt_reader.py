@@ -455,10 +455,21 @@ class ClaudeReceiptReader:
 Transport = Callable[[str, dict, dict], tuple[int, dict]]
 
 
+def _ssl_context():
+    """OS の証明書ストアを使う SSL コンテキスト（配布用アプリの Mac では Python 既定の証明書が空のため）。"""
+    import ssl
+
+    try:
+        import truststore
+    except ImportError:
+        return ssl.create_default_context()
+    return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+
 def _urllib_transport(url: str, headers: dict, body: dict) -> tuple[int, dict]:
     req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"), headers=headers, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=180) as r:
+        with urllib.request.urlopen(req, timeout=180, context=_ssl_context()) as r:
             return r.status, json.loads(r.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         try:

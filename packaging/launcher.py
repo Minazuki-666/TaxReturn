@@ -118,16 +118,22 @@ def smoke_test() -> list[str]:
         except Exception:  # noqa: BLE001
             problems.append("画面を組み立てられません:\n" + traceback.format_exc())
 
-    # 証憑の読み取りに使う SDK と、HTTPS の証明書
+    # 証憑の読み取りに使う SDK と、HTTPS の証明書（OS の証明書ストアを truststore で使う）
     try:
         import anthropic
-        import certifi
 
         anthropic.Anthropic(api_key="smoke-test")
-        if not Path(certifi.where()).is_file():
-            problems.append(f"証明書ファイルがありません: {certifi.where()}")
     except Exception as e:  # noqa: BLE001
         problems.append(f"Anthropic SDK を使えません: {e!r}")
+    try:
+        from taxreturn.core.receipt_reader import _ssl_context
+
+        import truststore
+
+        if not isinstance(_ssl_context(), truststore.SSLContext):
+            problems.append("OS の証明書ストアを使えません")
+    except Exception as e:  # noqa: BLE001
+        problems.append(f"HTTPS の準備ができません: {e!r}")
 
     return problems
 
