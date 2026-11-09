@@ -5,14 +5,11 @@
 
 from __future__ import annotations
 
-import threading
-from collections.abc import Callable
 from pathlib import Path
 
-from PySide6.QtCore import QDate, QObject, Qt, Signal
+from PySide6.QtCore import QDate, Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
-    QDateEdit,
     QDialog,
     QFileDialog,
     QGridLayout,
@@ -30,19 +27,28 @@ from taxreturn.core.depreciation import SMALL_ASSET_LIMIT
 from taxreturn.core import receipt_reader
 from taxreturn.core.tax_return import salary_word
 from taxreturn.core.ledger import (
-    EVIDENCE_SUFFIXES,
     Ledger,
     LedgerError,
     LineDraft,
     Transaction,
     TransactionDraft,
     booked_amount,
-    is_evidence_suffix,
+)
+from taxreturn.ui.forms import date_edit, field, qdate, yen_spin
+from taxreturn.ui.reading import (
+    EVIDENCE_FILTER,
+    READ_LABEL,
+    READING_LABEL,
+    ReaderFactory,
+    ReadJob,
+    accepts_single_file,
+    dropped_file,
+    prepare_reader,
+    show_status,
+    unsupported_file_message,
 )
 from taxreturn.ui.widgets import DropZone, Segment, button, label, repolish
 
-EVIDENCE_FILTER = "証憑ファイル (" + " ".join(f"*{x}" for x in sorted(EVIDENCE_SUFFIXES)) + ")"
-MAX_YEN = 2_000_000_000
 SALARY_HINT = ("TA・RA・アルバイトなどの給与は、ここ（帳簿の収入）ではなく「確定申告書」画面の源泉徴収票に入れます。"
                "帳簿に入れると雑所得などの収入になり、給与所得控除が引かれません。")
 
@@ -68,23 +74,6 @@ def ask_salary(parent: QWidget, word: str) -> str:
 W_ACCOUNT, W_AMOUNT, W_RATIO, W_BOOKED, W_REMOVE = 170, 130, 84, 96, 32
 
 
-def _field(title: str, widget: QWidget, hint: str = "") -> QVBoxLayout:
-    box = QVBoxLayout()
-    box.setSpacing(6)
-    box.addWidget(label(title, "fieldLabel"))
-    box.addWidget(widget)
-    if hint:
-        box.addWidget(label(hint, "cardHint"))
-    return box
-
-
-def _yen_spin(minimum: int = 0) -> QSpinBox:
-    s = QSpinBox(minimum=minimum, maximum=MAX_YEN, prefix="¥ ", singleStep=100)
-    s.setGroupSeparatorShown(True)
-    s.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-    return s
-
-
 class LineRow(QWidget):
     """明細1行：科目・摘要・金額・事業割合・計上額。"""
 
@@ -98,7 +87,7 @@ class LineRow(QWidget):
         self.account_combo = QComboBox()
         self.account_combo.setFixedWidth(W_ACCOUNT)
         self.description_edit = QLineEdit(placeholderText="品名・内容（例：コピー用紙 A4 500枚）")
-        self.amount_spin = _yen_spin()
+        self.amount_spin = yen_spin()
         self.amount_spin.setFixedWidth(W_AMOUNT)
         self.ratio_spin = QSpinBox(minimum=0, maximum=100, value=100, suffix=" %")
         self.ratio_spin.setFixedWidth(W_RATIO)
@@ -174,16 +163,6 @@ class LineRow(QWidget):
         )
 
 
-class _ReadSignals(QObject):
-    """別スレッドの読み取り結果を画面のスレッドに届ける。"""
-
-    done = Signal(object)
-    failed = Signal(str)
-
-
-ReaderFactory = Callable[[], "receipt_reader.ReceiptReader | None"]
-
-
 class TransactionDialog(QDialog):
     """取引1件を入力する。保存を押すとその場で帳簿に保存し、失敗したら閉じずにエラーを出す。"""
 
@@ -198,10 +177,9 @@ class TransactionDialog(QDialog):
         # 証憑を入れたらすぐ読み取るか（設定画面で選ぶ）
         self.auto_read = (bool(receipt_reader.load_config(ledger.data_dir).get("auto_read"))
                           if auto_read is None else auto_read)
-        # 親を持たせない：読み取り中にダイアログを閉じても、別スレッドからの通知先が消えないように
-        self._read_signals = _ReadSignals()
-        self._read_signals.done.connect(self._on_read_done)
-        self._read_signals.failed.connect(self._on_read_failed)
+        self._read_job = ReadJob()
+        self._read_job.done.connect(self._on_read_done)
+        self._read_job.failed.connect(self._on_read_failed)
         self.reading = False
         self.saved_id: int | None = None
         # 「源泉徴収票として入力」を選んで閉じたとき True。呼び出し元が源泉徴収票の入力を開く
@@ -215,21 +193,20 @@ class TransactionDialog(QDialog):
         self.setMinimumWidth(780)
 
         # ---- 取引全体（証憑1枚分）
-        self.date_edit = QDateEdit(calendarPopup=True)
-        self.date_edit.setDisplayFormat("yyyy/MM/dd")
+        self.date_edit = date_edit()
         self.kind_segment = Segment([(k.label, k) for k in (Kind.EXPENSE, Kind.INCOME)])
         self.counterparty_edit = QLineEdit(placeholderText="例：Amazon、〇〇文具店")
-        self.total_spin = _yen_spin(minimum=0)
+        self.total_spin = yen_spin()
         self.total_spin.setObjectName("amount")
         self.memo_edit = QLineEdit(placeholderText="任意（例：注文番号）")
 
         top = QGridLayout()
         top.setHorizontalSpacing(16)
         top.setVerticalSpacing(14)
-        top.addLayout(_field("取引日", self.date_edit), 0, 0)
-        top.addLayout(_field("取引分類", self.kind_segment), 0, 1)
-        top.addLayout(_field("取引先", self.counterparty_edit), 1, 0)
-        top.addLayout(_field("証憑の合計（税込）", self.total_spin), 1, 1)
+        top.addLayout(field("取引日", self.date_edit), 0, 0)
+        top.addLayout(field("取引分類", self.kind_segment), 0, 1)
+        top.addLayout(field("取引先", self.counterparty_edit), 1, 0)
+        top.addLayout(field("証憑の合計（税込）", self.total_spin), 1, 1)
         top.setColumnStretch(0, 1)
         top.setColumnStretch(1, 1)
 
@@ -301,7 +278,7 @@ class TransactionDialog(QDialog):
         self.drop_zone.file_dropped.connect(self.set_evidence_file)
         self.remove_evidence_btn = button("外す", "ghost")
         self.remove_evidence_btn.clicked.connect(self._remove_evidence)
-        self.read_button = button("✨ 読み取って入力", "primary",
+        self.read_button = button(READ_LABEL, "primary",
                                   tooltip="証憑の写真・PDF から取引日・取引先・金額・明細を読み取り、下書きとして入れます")
         self.read_button.clicked.connect(lambda: self.read_evidence())
         self.drop_zone.trailing.addWidget(self.read_button)
@@ -330,7 +307,7 @@ class TransactionDialog(QDialog):
         layout.addWidget(sub)
         layout.addSpacing(14)
         # 証憑を先に入れて「読み取って入力」できるよう、いちばん上に置く
-        layout.addLayout(_field("証憑（レシート・領収書）", self.drop_zone))
+        layout.addLayout(field("証憑（レシート・領収書）", self.drop_zone))
         layout.addWidget(self.read_status)
         layout.addSpacing(12)
         layout.addLayout(top)
@@ -343,7 +320,7 @@ class TransactionDialog(QDialog):
         layout.addLayout(booked_row)
         layout.addWidget(self.asset_hint)
         layout.addSpacing(10)
-        layout.addLayout(_field("メモ", self.memo_edit))
+        layout.addLayout(field("メモ", self.memo_edit))
         layout.addSpacing(18)
         layout.addLayout(footer)
 
@@ -363,8 +340,7 @@ class TransactionDialog(QDialog):
             self.kind_segment.set_value(Kind.EXPENSE)
             self.add_line()
         else:
-            d = tx.tx_date
-            self.date_edit.setDate(QDate(d.year, d.month, d.day))
+            self.date_edit.setDate(qdate(tx.tx_date))
             self.kind_segment.set_value(tx.kind)
             self.counterparty_edit.setText(tx.counterparty)
             self.memo_edit.setText(tx.memo)
@@ -523,10 +499,7 @@ class TransactionDialog(QDialog):
 
     # ------------------------------------------------------------ 読み取り
     def _show_read_status(self, text: str, tone: str | None) -> None:
-        self.read_status.setText(text)
-        self.read_status.setProperty("tone", tone or "")
-        repolish(self.read_status)
-        self.read_status.setVisible(bool(text))
+        show_status(self.read_status, text, tone)
 
     def read_evidence(self, quiet_if_unset: bool = False) -> None:
         """証憑を別スレッドで読み取り、終わったら下書きとして入力欄に入れる。
@@ -536,37 +509,21 @@ class TransactionDialog(QDialog):
         path = self.evidence_file()
         if path is None or self.reading:
             return
-        try:
-            reader = self.reader_factory()
-        except Exception as e:  # noqa: BLE001  設定の読み込み失敗なども画面に出す
-            self._show_read_status(f"読み取りの準備に失敗しました：{e}", "warn")
-            return
+        reader = prepare_reader(
+            self.reader_factory, self._show_read_status, quiet_if_unset=quiet_if_unset,
+            unset_message="読み取りには AI の API キーが必要です。左下の「設定」で使う AI とキーを登録してください。")
         if reader is None:
-            if quiet_if_unset:
-                return
-            self._show_read_status(
-                "読み取りには AI の API キーが必要です。左下の「設定」で使う AI とキーを登録してください。", "warn")
             return
         accounts = self.ledger.accounts(include_auto=False)
         self.reading = True
         self.read_button.setEnabled(False)
-        self.read_button.setText("読み取り中…")
+        self.read_button.setText(READING_LABEL)
         self._show_read_status("証憑を読み取っています（数秒〜数十秒かかります）", None)
-        signals = self._read_signals
-
-        def work() -> None:
-            try:
-                signals.done.emit(reader.read(path, accounts))
-            except receipt_reader.ReadError as e:
-                signals.failed.emit(str(e))
-            except Exception as e:  # noqa: BLE001  想定外の失敗も画面に出して入力を続けられるようにする
-                signals.failed.emit(f"読み取りに失敗しました（{type(e).__name__}: {e}）")
-
-        threading.Thread(target=work, daemon=True).start()
+        self._read_job.start(lambda: reader.read(path, accounts))
 
     def _finish_reading(self) -> None:
         self.reading = False
-        self.read_button.setText("✨ 読み取って入力")
+        self.read_button.setText(READ_LABEL)
         self._update_evidence()
 
     def _on_read_failed(self, message: str) -> None:
@@ -587,8 +544,7 @@ class TransactionDialog(QDialog):
     def apply_draft(self, draft: receipt_reader.ReceiptDraft) -> None:
         """読み取り結果を入力欄に入れる（保存はしない）。"""
         if draft.tx_date is not None:
-            d = draft.tx_date
-            self.date_edit.setDate(QDate(d.year, d.month, d.day))
+            self.date_edit.setDate(qdate(draft.tx_date))
         self.kind_segment.set_value(draft.kind)
         if draft.counterparty:
             self.counterparty_edit.setText(draft.counterparty)
@@ -611,10 +567,9 @@ class TransactionDialog(QDialog):
             self.set_evidence_file(Path(path))
 
     def set_evidence_file(self, path: Path) -> None:
-        if not is_evidence_suffix(path):
-            self._show_read_status(
-                f"この種類のファイル（{path.suffix or '拡張子なし'}）は証憑にできません。"
-                "写真（JPEG・PNG・HEIC など）か PDF にしてください。", "warn")
+        problem = unsupported_file_message(path, "証憑にできません")
+        if problem:
+            self._show_read_status(problem, "warn")
             return
         self._evidence_change = path
         self._update_evidence()
@@ -629,12 +584,11 @@ class TransactionDialog(QDialog):
         self._update_evidence()
 
     def dragEnterEvent(self, event):  # noqa: N802 (Qt の命名)
-        urls = event.mimeData().urls()
-        if len(urls) == 1 and urls[0].isLocalFile():
+        if accepts_single_file(event):
             event.acceptProposedAction()
 
     def dropEvent(self, event):  # noqa: N802
-        self.set_evidence_file(Path(event.mimeData().urls()[0].toLocalFile()))
+        self.set_evidence_file(dropped_file(event))
         event.acceptProposedAction()
 
     # ------------------------------------------------------------------ save

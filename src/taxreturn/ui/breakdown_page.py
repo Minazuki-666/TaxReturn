@@ -8,11 +8,12 @@ from __future__ import annotations
 
 from PySide6.QtCore import QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPainterPath
-from PySide6.QtWidgets import QFrame, QHBoxLayout, QScrollArea, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QHBoxLayout, QVBoxLayout, QWidget
 
 from taxreturn.core.accounts import Kind
 from taxreturn.core.ledger import BreakdownRow, Ledger
 from taxreturn.ui import theme
+from taxreturn.ui.forms import transparent_scroll
 from taxreturn.ui.widgets import Card, Segment, StatCard, label, yen
 
 NAME_W, VALUE_W, SHARE_W, BAR_H = 150, 120, 64, 12
@@ -112,11 +113,7 @@ class BreakdownPage(QWidget):
         self.rows_layout = QVBoxLayout(self.rows_host)
         self.rows_layout.setContentsMargins(0, 0, 0, 8)
         self.rows_layout.setSpacing(0)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setWidget(self.rows_host)
-        scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
+        scroll = transparent_scroll(self.rows_host)
 
         self.footnote = label("", "cardHint")
         self.footnote.setContentsMargins(16, 0, 16, 10)

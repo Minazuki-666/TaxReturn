@@ -4,11 +4,10 @@ from __future__ import annotations
 
 from datetime import date
 
-from PySide6.QtCore import QDate, Qt
+from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
-    QDateEdit,
     QDialog,
     QGridLayout,
     QHBoxLayout,
@@ -24,28 +23,8 @@ from PySide6.QtWidgets import (
 
 from taxreturn.core import depreciation as dep
 from taxreturn.core.ledger import AssetDraft, FixedAsset, Ledger, LedgerError
+from taxreturn.ui.forms import date_edit, field, qdate, yen_spin
 from taxreturn.ui.widgets import Segment, button, label, repolish, yen
-
-
-def _field(title: str, widget: QWidget | None = None, layout=None) -> QVBoxLayout:
-    box = QVBoxLayout()
-    box.setSpacing(6)
-    box.addWidget(label(title, "fieldLabel"))
-    if widget is not None:
-        box.addWidget(widget)
-    if layout is not None:
-        box.addLayout(layout)
-    return box
-
-
-def _qdate(d: date) -> QDate:
-    return QDate(d.year, d.month, d.day)
-
-
-def _date_edit() -> QDateEdit:
-    e = QDateEdit(calendarPopup=True)
-    e.setDisplayFormat("yyyy/MM/dd")
-    return e
 
 
 class AssetDialog(QDialog):
@@ -61,12 +40,10 @@ class AssetDialog(QDialog):
         self.name_edit = QLineEdit(placeholderText="例：ノートパソコン")
         self.quantity_edit = QLineEdit(placeholderText="例：1台")
         self.purchase_combo = QComboBox()
-        self.acquired_edit = _date_edit()
-        self.start_edit = _date_edit()
-        self.cost_spin = QSpinBox(maximum=2_000_000_000, prefix="¥ ", singleStep=1000)
-        self.cost_spin.setGroupSeparatorShown(True)
+        self.acquired_edit = date_edit()
+        self.start_edit = date_edit()
+        self.cost_spin = yen_spin(step=1000)
         self.cost_spin.setObjectName("amount")
-        self.cost_spin.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.class_label = label("", "statusChip")
         self.method_segment = Segment([(m.label, m) for m in dep.Method])
         self.life_spin = QSpinBox(minimum=2, maximum=50, value=4, suffix=" 年")
@@ -77,7 +54,7 @@ class AssetDialog(QDialog):
         self.life_preset.currentIndexChanged.connect(self._apply_preset)
         self.ratio_spin = QSpinBox(minimum=0, maximum=100, value=100, suffix=" %")
         self.disposed_check = QCheckBox("売却・除却した")
-        self.disposed_edit = _date_edit()
+        self.disposed_edit = date_edit()
         self.memo_edit = QLineEdit(placeholderText="任意")
 
         life_row = QHBoxLayout()
@@ -94,17 +71,17 @@ class AssetDialog(QDialog):
         grid = QGridLayout()
         grid.setHorizontalSpacing(16)
         grid.setVerticalSpacing(12)
-        grid.addLayout(_field("名称", self.name_edit), 0, 0)
-        grid.addLayout(_field("数量", self.quantity_edit), 0, 1)
-        grid.addLayout(_field("購入した取引（証憑）", self.purchase_combo), 1, 0, 1, 2)
-        grid.addLayout(_field("取得日", self.acquired_edit), 2, 0)
-        grid.addLayout(_field("事業に使い始めた日", self.start_edit), 2, 1)
-        grid.addLayout(_field("取得価額（税込）", layout=cost_row), 3, 0)
-        grid.addLayout(_field("償却方法", self.method_segment), 3, 1)
-        grid.addLayout(_field("耐用年数", layout=life_row), 4, 0)
-        grid.addLayout(_field("事業専用割合", self.ratio_spin), 4, 1)
-        grid.addLayout(_field("処分", layout=disposed_row), 5, 0)
-        grid.addLayout(_field("メモ", self.memo_edit), 5, 1)
+        grid.addLayout(field("名称", self.name_edit), 0, 0)
+        grid.addLayout(field("数量", self.quantity_edit), 0, 1)
+        grid.addLayout(field("購入した取引（証憑）", self.purchase_combo), 1, 0, 1, 2)
+        grid.addLayout(field("取得日", self.acquired_edit), 2, 0)
+        grid.addLayout(field("事業に使い始めた日", self.start_edit), 2, 1)
+        grid.addLayout(field("取得価額（税込）", layout=cost_row), 3, 0)
+        grid.addLayout(field("償却方法", self.method_segment), 3, 1)
+        grid.addLayout(field("耐用年数", layout=life_row), 4, 0)
+        grid.addLayout(field("事業専用割合", self.ratio_spin), 4, 1)
+        grid.addLayout(field("処分", layout=disposed_row), 5, 0)
+        grid.addLayout(field("メモ", self.memo_edit), 5, 1)
         grid.setColumnStretch(0, 1)
         grid.setColumnStretch(1, 1)
 
@@ -182,9 +159,9 @@ class AssetDialog(QDialog):
     def _load(self, a: FixedAsset | None, purchase_tx_id: int | None) -> None:
         today = date.today()
         if a is None:
-            self.acquired_edit.setDate(_qdate(today))
-            self.start_edit.setDate(_qdate(today))
-            self.disposed_edit.setDate(_qdate(today))
+            self.acquired_edit.setDate(qdate(today))
+            self.start_edit.setDate(qdate(today))
+            self.disposed_edit.setDate(qdate(today))
             self.disposed_edit.setEnabled(False)
             self.method_segment.set_value(dep.Method.STRAIGHT)
             if purchase_tx_id is not None:
@@ -194,15 +171,15 @@ class AssetDialog(QDialog):
         self.name_edit.setText(a.name)
         self.quantity_edit.setText(a.quantity)
         self.purchase_combo.setCurrentIndex(max(self.purchase_combo.findData(a.transaction_id), 0))
-        self.acquired_edit.setDate(_qdate(a.acquired_date))
-        self.start_edit.setDate(_qdate(a.start_date))
+        self.acquired_edit.setDate(qdate(a.acquired_date))
+        self.start_edit.setDate(qdate(a.start_date))
         self.cost_spin.setValue(a.cost)
         self.method_segment.set_value(a.method)
         if a.useful_life:
             self.life_spin.setValue(a.useful_life)
         self.ratio_spin.setValue(a.business_ratio)
         self.disposed_check.setChecked(a.disposed_date is not None)
-        self.disposed_edit.setDate(_qdate(a.disposed_date or today))
+        self.disposed_edit.setDate(qdate(a.disposed_date or today))
         self.disposed_edit.setEnabled(a.disposed_date is not None)
         self.memo_edit.setText(a.memo)
 
@@ -213,8 +190,8 @@ class AssetDialog(QDialog):
             return
         tx = self.ledger.transaction(tx_id)
         lines = [ln for ln in tx.lines if ln.account.code == "fixed_asset"]
-        self.acquired_edit.setDate(_qdate(tx.tx_date))
-        self.start_edit.setDate(_qdate(tx.tx_date))
+        self.acquired_edit.setDate(qdate(tx.tx_date))
+        self.start_edit.setDate(qdate(tx.tx_date))
         for t, remaining in self.ledger.asset_purchases(unregistered_only=False):
             if t.id == tx_id:
                 self.cost_spin.setValue(remaining if remaining > 0 else sum(ln.amount for ln in lines))
