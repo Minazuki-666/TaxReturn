@@ -1,10 +1,13 @@
-"""取引の入力・編集ダイアログ。"""
+"""取引の入力・編集ダイアログ。
+
+1枚の証憑（レシート・領収書）＝1取引。品目ごとに科目や家事按分を分けたいときは明細を追加する。
+"""
 
 from __future__ import annotations
 
 from pathlib import Path
 
-from PySide6.QtCore import QDate, Qt
+from PySide6.QtCore import QDate, Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDateEdit,
@@ -21,10 +24,21 @@ from PySide6.QtWidgets import (
 )
 
 from taxreturn.core.accounts import Kind
-from taxreturn.core.ledger import Ledger, LedgerError, Transaction, TransactionDraft, booked_amount
-from taxreturn.ui.widgets import DropZone, Segment, button, label
+from taxreturn.core.ledger import (
+    Ledger,
+    LedgerError,
+    LineDraft,
+    Transaction,
+    TransactionDraft,
+    booked_amount,
+)
+from taxreturn.ui.widgets import DropZone, Segment, button, label, repolish
 
 EVIDENCE_FILTER = "証憑ファイル (*.jpg *.jpeg *.png *.heic *.webp *.pdf);;すべてのファイル (*)"
+MAX_YEN = 2_000_000_000
+
+# 明細行の列幅（見出しと行で揃える）
+W_ACCOUNT, W_AMOUNT, W_RATIO, W_BOOKED, W_REMOVE = 170, 130, 84, 96, 32
 
 
 def _field(title: str, widget: QWidget, hint: str = "") -> QVBoxLayout:
@@ -37,6 +51,82 @@ def _field(title: str, widget: QWidget, hint: str = "") -> QVBoxLayout:
     return box
 
 
+def _yen_spin(minimum: int = 0) -> QSpinBox:
+    s = QSpinBox(minimum=minimum, maximum=MAX_YEN, prefix="¥ ", singleStep=100)
+    s.setGroupSeparatorShown(True)
+    s.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+    return s
+
+
+class LineRow(QWidget):
+    """明細1行：科目・摘要・金額・事業割合・計上額。"""
+
+    changed = Signal()
+    remove_requested = Signal(object)
+
+    def __init__(self, ledger: Ledger, kind: Kind):
+        super().__init__()
+        self.ledger = ledger
+        self.account_combo = QComboBox()
+        self.account_combo.setFixedWidth(W_ACCOUNT)
+        self.description_edit = QLineEdit(placeholderText="品名・内容（例：コピー用紙 A4 500枚）")
+        self.amount_spin = _yen_spin()
+        self.amount_spin.setFixedWidth(W_AMOUNT)
+        self.ratio_spin = QSpinBox(minimum=0, maximum=100, value=100, suffix=" %")
+        self.ratio_spin.setFixedWidth(W_RATIO)
+        self.ratio_spin.setToolTip("家事と共用の支出は、事業で使う割合を入れます（家事按分）。")
+        self.booked_label = label("")
+        self.booked_label.setFixedWidth(W_BOOKED)
+        self.booked_label.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+        self.remove_button = button("✕", "ghost", tooltip="この明細を削除")
+        self.remove_button.setFixedWidth(W_REMOVE)
+        self.remove_button.clicked.connect(lambda: self.remove_requested.emit(self))
+
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(8)
+        lay.addWidget(self.account_combo)
+        lay.addWidget(self.description_edit, 1)
+        lay.addWidget(self.amount_spin)
+        lay.addWidget(self.ratio_spin)
+        lay.addWidget(self.booked_label)
+        lay.addWidget(self.remove_button)
+
+        self.reload_accounts(kind)
+        self.amount_spin.valueChanged.connect(self._on_change)
+        self.ratio_spin.valueChanged.connect(self._on_change)
+        self._on_change()
+
+    def reload_accounts(self, kind: Kind) -> None:
+        current = self.account_combo.currentData()
+        self.account_combo.clear()
+        for a in self.ledger.accounts(kind, include_auto=False):
+            self.account_combo.addItem(a.name, a.id)
+        idx = self.account_combo.findData(current)
+        if idx >= 0:
+            self.account_combo.setCurrentIndex(idx)
+
+    def set_single(self, single: bool) -> None:
+        """明細が1行だけのときは、金額欄と削除ボタンを隠す（金額＝証憑の合計）。"""
+        self.amount_spin.setVisible(not single)
+        self.remove_button.setVisible(not single)
+
+    def booked(self) -> int:
+        return booked_amount(self.amount_spin.value(), self.ratio_spin.value())
+
+    def _on_change(self) -> None:
+        self.booked_label.setText(f"¥{self.booked():,}")
+        self.changed.emit()
+
+    def draft(self) -> LineDraft:
+        return LineDraft(
+            account_id=self.account_combo.currentData(),
+            amount=self.amount_spin.value(),
+            description=self.description_edit.text(),
+            business_ratio=self.ratio_spin.value(),
+        )
+
+
 class TransactionDialog(QDialog):
     """取引1件を入力する。保存を押すとその場で帳簿に保存し、失敗したら閉じずにエラーを出す。"""
 
@@ -46,28 +136,79 @@ class TransactionDialog(QDialog):
         self.ledger = ledger
         self.tx = tx
         self.saved_id: int | None = None
+        self.rows: list[LineRow] = []
         # 証憑の変更内容: None=変更なし / Path=新しいファイル / "remove"=外す
         self._evidence_change: Path | str | None = None
 
         self.setWindowTitle("取引の編集" if tx else "取引の追加")
         self.setAcceptDrops(True)
-        self.setMinimumWidth(620)
+        self.setMinimumWidth(780)
 
-        # ---- 入力欄
+        # ---- 取引全体（証憑1枚分）
         self.date_edit = QDateEdit(calendarPopup=True)
         self.date_edit.setDisplayFormat("yyyy/MM/dd")
         self.kind_segment = Segment([(k.label, k) for k in (Kind.EXPENSE, Kind.INCOME)])
-        self.account_combo = QComboBox()
-        self.description_edit = QLineEdit(placeholderText="例：プリンタ用紙 A4 500枚")
-        self.counterparty_edit = QLineEdit(placeholderText="例：〇〇文具店")
-        self.amount_spin = QSpinBox(maximum=2_000_000_000, prefix="¥ ", singleStep=100)
-        self.amount_spin.setObjectName("amount")
-        self.amount_spin.setGroupSeparatorShown(True)
-        self.ratio_spin = QSpinBox(minimum=0, maximum=100, value=100, suffix=" %")
-        self.ratio_spin.setToolTip("家事と共用の支出は、事業で使う割合を入れます（家事按分）。")
-        self.booked_label = label("", "sectionTitle")
-        self.memo_edit = QLineEdit(placeholderText="任意")
+        self.counterparty_edit = QLineEdit(placeholderText="例：Amazon、〇〇文具店")
+        self.total_spin = _yen_spin(minimum=0)
+        self.total_spin.setObjectName("amount")
+        self.memo_edit = QLineEdit(placeholderText="任意（例：注文番号）")
 
+        top = QGridLayout()
+        top.setHorizontalSpacing(16)
+        top.setVerticalSpacing(14)
+        top.addLayout(_field("取引日", self.date_edit), 0, 0)
+        top.addLayout(_field("取引分類", self.kind_segment), 0, 1)
+        top.addLayout(_field("取引先", self.counterparty_edit), 1, 0)
+        top.addLayout(_field("証憑の合計（税込）", self.total_spin), 1, 1)
+        top.setColumnStretch(0, 1)
+        top.setColumnStretch(1, 1)
+
+        # ---- 明細
+        self.add_line_button = button("＋ 明細を追加", "ghost",
+                                      tooltip="1枚の領収書に複数の品目があるときに分けて記録します")
+        self.add_line_button.clicked.connect(lambda: self.add_line())
+        self.status_label = label("", "statusChip")
+        lines_head = QHBoxLayout()
+        lines_head.addWidget(label("明細", "sectionTitle"))
+        lines_head.addSpacing(8)
+        lines_head.addWidget(self.status_label)
+        lines_head.addStretch(1)
+        lines_head.addWidget(self.add_line_button)
+
+        self.column_head = QWidget()
+        ch = QHBoxLayout(self.column_head)
+        ch.setContentsMargins(0, 0, 0, 0)
+        ch.setSpacing(8)
+        heads = {}
+        for text, width in (("科目", W_ACCOUNT), ("摘要", 0), ("金額", W_AMOUNT),
+                            ("事業割合", W_RATIO), ("計上額", W_BOOKED), ("", W_REMOVE)):
+            lb = label(text, "fieldLabel")
+            heads[text] = lb
+            if width:
+                lb.setFixedWidth(width)
+                if text == "計上額":
+                    lb.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+                ch.addWidget(lb)
+            else:
+                ch.addWidget(lb, 1)
+        self.amount_head = heads["金額"]
+        self.remove_head = heads[""]
+
+        self.lines_box = QVBoxLayout()
+        self.lines_box.setSpacing(8)
+        self.single_hint = label(
+            "品目ごとに科目や事業割合を分けたいときは「＋ 明細を追加」で分けます。", "cardHint"
+        )
+        self.booked_total_label = label("", "sectionTitle")
+        booked_row = QHBoxLayout()
+        booked_row.setContentsMargins(0, 4, W_REMOVE + 8, 0)
+        booked_row.addWidget(self.single_hint)
+        booked_row.addStretch(1)
+        booked_row.addWidget(label("計上額の合計", "cardHint"))
+        booked_row.addSpacing(8)
+        booked_row.addWidget(self.booked_total_label)
+
+        # ---- 証憑
         self.drop_zone = DropZone()
         self.drop_zone.clicked.connect(self._pick_evidence)
         self.drop_zone.file_dropped.connect(self.set_evidence_file)
@@ -75,35 +216,9 @@ class TransactionDialog(QDialog):
         self.remove_evidence_btn.clicked.connect(self._remove_evidence)
         self.drop_zone.trailing.addWidget(self.remove_evidence_btn)
 
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(16)
-        grid.setVerticalSpacing(14)
-        grid.addLayout(_field("取引日", self.date_edit), 0, 0)
-        grid.addLayout(_field("取引分類", self.kind_segment), 0, 1)
-        grid.addLayout(_field("科目", self.account_combo), 1, 0)
-        grid.addLayout(_field("取引先", self.counterparty_edit), 1, 1)
-        grid.addLayout(_field("摘要", self.description_edit), 2, 0, 1, 2)
-        grid.addLayout(_field("金額（総額・税込）", self.amount_spin), 3, 0)
-        ratio_row = QHBoxLayout()
-        ratio_row.setContentsMargins(0, 0, 0, 0)
-        ratio_row.setSpacing(12)
-        ratio_row.addWidget(self.ratio_spin, 1)
-        booked_box = QVBoxLayout()
-        booked_box.setSpacing(0)
-        booked_box.addWidget(label("計上額", "cardHint"))
-        booked_box.addWidget(self.booked_label)
-        ratio_row.addLayout(booked_box, 1)
-        ratio_wrap = QWidget()
-        ratio_wrap.setLayout(ratio_row)
-        grid.addLayout(_field("事業割合（家事按分）", ratio_wrap), 3, 1)
-        grid.addLayout(_field("メモ", self.memo_edit), 4, 0, 1, 2)
-        grid.addLayout(_field("証憑（レシート・領収書）", self.drop_zone), 5, 0, 1, 2)
-        grid.setColumnStretch(0, 1)
-        grid.setColumnStretch(1, 1)
-
         # ---- ヘッダーとフッター
         title = label("取引を編集" if tx else "取引を追加", "pageTitle")
-        sub = label("レシート・領収書と1:1で紐づけて記録します。", "pageSubtitle")
+        sub = label("レシート・領収書1枚につき1件。品目が複数あるときは明細で分けます。", "pageSubtitle")
         self.cancel_button = button("キャンセル")
         self.cancel_button.clicked.connect(self.reject)
         self.save_button = button("保存", "primary")
@@ -120,13 +235,22 @@ class TransactionDialog(QDialog):
         layout.addWidget(title)
         layout.addWidget(sub)
         layout.addSpacing(14)
-        layout.addLayout(grid)
+        layout.addLayout(top)
+        layout.addSpacing(18)
+        layout.addLayout(lines_head)
+        layout.addSpacing(4)
+        layout.addWidget(self.column_head)
+        layout.addLayout(self.lines_box)
+        layout.addLayout(booked_row)
+        layout.addSpacing(10)
+        layout.addLayout(_field("メモ", self.memo_edit))
+        layout.addSpacing(10)
+        layout.addLayout(_field("証憑（レシート・領収書）", self.drop_zone))
         layout.addSpacing(18)
         layout.addLayout(footer)
 
         self.kind_segment.changed.connect(lambda _: self._reload_accounts())
-        self.amount_spin.valueChanged.connect(self._update_booked)
-        self.ratio_spin.valueChanged.connect(self._update_booked)
+        self.total_spin.valueChanged.connect(self._on_total_changed)
 
         self._load(tx, default_year)
 
@@ -138,37 +262,100 @@ class TransactionDialog(QDialog):
                 today = QDate(default_year, 12, 31)
             self.date_edit.setDate(today)
             self.kind_segment.set_value(Kind.EXPENSE)
-            self._reload_accounts()
+            self.add_line()
         else:
             d = tx.tx_date
             self.date_edit.setDate(QDate(d.year, d.month, d.day))
             self.kind_segment.set_value(tx.kind)
-            self._reload_accounts()
-            self.account_combo.setCurrentIndex(self.account_combo.findData(tx.account.id))
-            self.description_edit.setText(tx.description)
             self.counterparty_edit.setText(tx.counterparty)
-            self.amount_spin.setValue(tx.amount)
-            self.ratio_spin.setValue(tx.business_ratio)
             self.memo_edit.setText(tx.memo)
-        self._update_booked()
+            self.total_spin.blockSignals(True)
+            self.total_spin.setValue(tx.total)
+            self.total_spin.blockSignals(False)
+            for ln in tx.lines:
+                row = self.add_line()
+                row.account_combo.setCurrentIndex(row.account_combo.findData(ln.account.id))
+                row.description_edit.setText(ln.description)
+                row.amount_spin.setValue(ln.amount)
+                row.ratio_spin.setValue(ln.business_ratio)
+        self._refresh_lines()
         self._update_evidence()
 
     def kind(self) -> Kind:
         return self.kind_segment.value()
 
     def _reload_accounts(self) -> None:
-        current = self.account_combo.currentData()
-        self.account_combo.clear()
-        for a in self.ledger.accounts(self.kind(), include_auto=False):
-            self.account_combo.addItem(a.name, a.id)
-        idx = self.account_combo.findData(current)
-        if idx >= 0:
-            self.account_combo.setCurrentIndex(idx)
+        for row in self.rows:
+            row.reload_accounts(self.kind())
 
-    def _update_booked(self) -> None:
-        v = booked_amount(self.amount_spin.value(), self.ratio_spin.value())
-        self.booked_label.setText(f"¥{v:,}")
+    # ----------------------------------------------------------------- lines
+    def add_line(self) -> LineRow:
+        row = LineRow(self.ledger, self.kind())
+        if self.rows:
+            # 残りの金額を新しい行に入れておく
+            row.amount_spin.setValue(max(self.total_spin.value() - self._line_sum(), 0))
+            row.account_combo.setCurrentIndex(self.rows[-1].account_combo.currentIndex())
+        row.changed.connect(self._refresh_status)
+        row.remove_requested.connect(self.remove_line)
+        self.rows.append(row)
+        self.lines_box.addWidget(row)
+        self._refresh_lines()
+        if len(self.rows) > 1:
+            row.description_edit.setFocus()
+        return row
 
+    def remove_line(self, row: LineRow) -> None:
+        if len(self.rows) <= 1:
+            return
+        self.rows.remove(row)
+        self.lines_box.removeWidget(row)
+        row.deleteLater()
+        self._refresh_lines()
+
+    def _line_sum(self) -> int:
+        return sum(r.amount_spin.value() for r in self.rows)
+
+    def _single(self) -> bool:
+        return len(self.rows) == 1
+
+    def _refresh_lines(self) -> None:
+        single = self._single()
+        for r in self.rows:
+            r.set_single(single)
+        self.amount_head.setVisible(not single)
+        self.remove_head.setVisible(not single)
+        self.single_hint.setVisible(single)
+        if single:
+            self._sync_single_amount()
+        self._refresh_status()
+
+    def _on_total_changed(self) -> None:
+        if self._single():
+            self._sync_single_amount()
+        self._refresh_status()
+
+    def _sync_single_amount(self) -> None:
+        if self.rows:
+            self.rows[0].amount_spin.setValue(self.total_spin.value())
+
+    def _refresh_status(self) -> None:
+        booked = sum(r.booked() for r in self.rows)
+        self.booked_total_label.setText(f"¥{booked:,}")
+        if self._single():
+            self.status_label.setVisible(False)
+            return
+        diff = self.total_spin.value() - self._line_sum()
+        self.status_label.setVisible(True)
+        if diff == 0:
+            self.status_label.setText(f"✓ 合計と一致（¥{self._line_sum():,}）")
+            self.status_label.setProperty("tone", "ok")
+        else:
+            word = "不足" if diff > 0 else "超過"
+            self.status_label.setText(f"明細の合計 ¥{self._line_sum():,}・{word} ¥{abs(diff):,}")
+            self.status_label.setProperty("tone", "warn")
+        repolish(self.status_label)
+
+    # -------------------------------------------------------------- evidence
     def _update_evidence(self) -> None:
         change = self._evidence_change
         if isinstance(change, Path):
@@ -184,7 +371,6 @@ class TransactionDialog(QDialog):
         )
         self.remove_evidence_btn.setVisible(has)
 
-    # -------------------------------------------------------------- evidence
     def _pick_evidence(self) -> None:
         path, _ = QFileDialog.getOpenFileName(self, "証憑ファイルを選択", "", EVIDENCE_FILTER)
         if path:
@@ -215,16 +401,18 @@ class TransactionDialog(QDialog):
         return TransactionDraft(
             tx_date=self.date_edit.date().toPython(),
             kind=self.kind(),
-            account_id=self.account_combo.currentData(),
-            amount=self.amount_spin.value(),
-            description=self.description_edit.text(),
+            lines=[r.draft() for r in self.rows],
             counterparty=self.counterparty_edit.text(),
-            business_ratio=self.ratio_spin.value(),
             memo=self.memo_edit.text(),
+            total=self.total_spin.value(),
         )
 
     def _save(self) -> None:
         change = self._evidence_change
+        if self.total_spin.value() <= 0:
+            QMessageBox.warning(self, "保存できません", "証憑の合計金額を入力してください。")
+            self.total_spin.setFocus()
+            return
         try:
             if self.tx is None:
                 evidence = change if isinstance(change, Path) else None

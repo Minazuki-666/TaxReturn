@@ -180,6 +180,9 @@ QComboBox QAbstractItemView {{
     background: {t.surface}; border: 1px solid {t.border}; border-radius: 8px; padding: 4px;
     selection-background-color: {t.primary_soft}; selection-color: {t.text};
 }}
+#statusChip {{ border-radius: 10px; padding: 3px 10px; font-size: 12px; font-weight: 600; }}
+#statusChip[tone="ok"] {{ background: {t.income_soft}; color: {t.income}; }}
+#statusChip[tone="warn"] {{ background: {t.warn_soft}; color: {t.warn}; }}
 #fieldLabel {{ color: {t.muted}; font-size: 12px; font-weight: 600; }}
 
 /* ---- 表 ---- */

@@ -63,25 +63,25 @@ class TransactionTableModel(QAbstractTableModel):
         tx = self.rows[index.row()]
         col = index.column()
         if role == Qt.DisplayRole:
+            n = len(tx.lines)
             return (
                 tx.tx_date.strftime("%Y/%m/%d"),
                 tx.kind.label,
-                tx.account.name,
-                tx.description,
+                tx.account_label,
+                (f"［{n}品目］" if n > 1 else "") + tx.description,
                 tx.counterparty,
-                f"¥{tx.amount:,}",
-                f"¥{tx.booked_amount:,}"
-                + (f"  ({tx.business_ratio}%)" if tx.business_ratio != 100 else ""),
+                f"¥{tx.total:,}",
+                f"¥{tx.booked_amount:,}" + ("  (按分)" if tx.booked_amount != tx.total else ""),
                 tx.evidence.original_name if tx.evidence else "未添付",
             )[col]
         if role == SORT_ROLE:
             return (
                 (tx.tx_date.isoformat(), tx.id),
                 tx.kind.value,
-                tx.account.name,
+                tx.account_label,
                 tx.description,
                 tx.counterparty,
-                tx.amount,
+                tx.total,
                 tx.booked_amount,
                 tx.evidence.original_name if tx.evidence else "",
             )[col]
@@ -93,13 +93,24 @@ class TransactionTableModel(QAbstractTableModel):
         if role == Qt.TextAlignmentRole:
             return int((Qt.AlignRight if col in _RIGHT else Qt.AlignLeft) | Qt.AlignVCenter)
         if role == Qt.ToolTipRole:
-            if col in (3, 4):
-                return (tx.description, tx.counterparty)[col - 3] or None
-            if col == 6 and tx.business_ratio != 100:
-                return f"事業割合 {tx.business_ratio}%（家事按分）"
+            if col == 4:
+                return tx.counterparty or None
+            if col in (2, 3, 6) and (len(tx.lines) > 1 or tx.booked_amount != tx.total):
+                return lines_tooltip(tx)
+            if col == 3:
+                return tx.description or None
         if role == Qt.UserRole:
             return tx
         return None
+
+
+def lines_tooltip(tx: Transaction) -> str:
+    """明細の内訳をツールチップ用の文字列にする。"""
+    rows = []
+    for ln in tx.lines:
+        ratio = f"（事業 {ln.business_ratio}% → ¥{ln.booked_amount:,}）" if ln.business_ratio != 100 else ""
+        rows.append(f"・{ln.account.name}　{ln.description or '—'}　¥{ln.amount:,}{ratio}")
+    return "\n".join(["明細", *rows])
 
 
 class TransactionFilter(QSortFilterProxyModel):
@@ -132,7 +143,8 @@ class TransactionFilter(QSortFilterProxyModel):
         if not self.text:
             return True
         hay = " ".join(
-            (tx.account.name, tx.description, tx.counterparty, tx.memo, str(tx.amount))
+            (*(ln.account.name for ln in tx.lines), tx.description, tx.counterparty, tx.memo,
+             str(tx.total))
         ).lower()
         return all(word in hay for word in self.text.split())
 
@@ -418,7 +430,7 @@ class MainWindow(QMainWindow):
         tx = self.selected()
         if tx is None:
             return
-        msg = f"{tx.tx_date:%Y/%m/%d}  {tx.account.name}  ¥{tx.amount:,} を削除しますか？"
+        msg = f"{tx.tx_date:%Y/%m/%d}  {tx.counterparty or tx.account_label}  ¥{tx.total:,} を削除しますか？"
         if tx.evidence:
             msg += "\n\n紐づいた証憑ファイルは削除せず、データフォルダの evidence/_removed に移します。"
         if QMessageBox.question(self, "取引の削除", msg) != QMessageBox.Yes:

@@ -1,4 +1,4 @@
-"""帳簿（取引・証憑・科目）の保存と取り出し。
+"""帳簿（取引・明細・証憑・科目）の保存と取り出し。
 
 データはすべて data_dir の下に置く。
 
@@ -7,7 +7,16 @@
       evidence/YYYY/      取り込んだ証憑ファイル（元ファイルのコピー）
       evidence/_removed/  取引から外した証憑（法定保存期間があるため削除せず退避）
 
-証憑と取引は 1:1 で対応させる。
+構造：
+
+    取引（transactions）  … 証憑1枚に対応する単位。日付・取引先・合計額を持つ
+      └ 明細（transaction_lines）… 科目・摘要・金額・事業割合。1取引に1行以上
+    証憑（evidences）      … 取引と 1:1
+
+Amazon の注文のように1枚の領収書に複数の品目が載っている場合は、
+取引を1件にして明細を品目ごとに分ける。明細の合計は取引の合計と一致しなければならない。
+
+証憑と取引の 1:1 は DB の制約で保証する。
 - evidences.transaction_id に UNIQUE 制約 → 1つの取引に証憑は最大1件
 - evidences.sha256 に UNIQUE 制約 → 同じファイルを2つの取引に紐づけられない
 """
@@ -15,6 +24,7 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import shutil
 import sqlite3
 from dataclasses import dataclass, field
@@ -23,7 +33,7 @@ from pathlib import Path
 
 from taxreturn.core.accounts import DEFAULT_ACCOUNTS, Category, Kind
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 _SCHEMA_V1 = """
 CREATE TABLE accounts (
@@ -38,15 +48,14 @@ CREATE TABLE accounts (
 
 CREATE TABLE transactions (
     id              INTEGER PRIMARY KEY,
-    tx_date         TEXT    NOT NULL,              -- YYYY-MM-DD
-    year            INTEGER NOT NULL,              -- 年分（tx_date の年）
+    tx_date         TEXT    NOT NULL,
+    year            INTEGER NOT NULL,
     kind            TEXT    NOT NULL CHECK (kind IN ('income', 'expense')),
     account_id      INTEGER NOT NULL REFERENCES accounts(id),
-    description     TEXT    NOT NULL DEFAULT '',   -- 摘要
-    counterparty    TEXT    NOT NULL DEFAULT '',   -- 取引先
-    amount          INTEGER NOT NULL CHECK (amount > 0),  -- 支払/受取の総額（円）
-    business_ratio  INTEGER NOT NULL DEFAULT 100
-                    CHECK (business_ratio BETWEEN 0 AND 100), -- 事業割合（家事按分, %）
+    description     TEXT    NOT NULL DEFAULT '',
+    counterparty    TEXT    NOT NULL DEFAULT '',
+    amount          INTEGER NOT NULL CHECK (amount > 0),
+    business_ratio  INTEGER NOT NULL DEFAULT 100 CHECK (business_ratio BETWEEN 0 AND 100),
     memo            TEXT    NOT NULL DEFAULT '',
     created_at      TEXT    NOT NULL,
     updated_at      TEXT    NOT NULL,
@@ -58,11 +67,49 @@ CREATE TABLE evidences (
     id              INTEGER PRIMARY KEY,
     transaction_id  INTEGER NOT NULL UNIQUE REFERENCES transactions(id) ON DELETE RESTRICT,
     sha256          TEXT    NOT NULL UNIQUE,
-    stored_path     TEXT    NOT NULL,              -- data_dir からの相対パス
+    stored_path     TEXT    NOT NULL,
     original_name   TEXT    NOT NULL,
     size            INTEGER NOT NULL,
     added_at        TEXT    NOT NULL
 );
+"""
+
+# v2: 1取引に複数の明細を持てるようにする（1枚の領収書に複数品目があるケース）
+_MIGRATE_V1_TO_V2 = """
+CREATE TABLE transactions_v2 (
+    id              INTEGER PRIMARY KEY,
+    tx_date         TEXT    NOT NULL,              -- YYYY-MM-DD
+    year            INTEGER NOT NULL,              -- 年分（tx_date の年）
+    kind            TEXT    NOT NULL CHECK (kind IN ('income', 'expense')),
+    counterparty    TEXT    NOT NULL DEFAULT '',   -- 取引先
+    total           INTEGER NOT NULL CHECK (total > 0),  -- 証憑の合計額（円・税込）
+    memo            TEXT    NOT NULL DEFAULT '',
+    created_at      TEXT    NOT NULL,
+    updated_at      TEXT    NOT NULL,
+    CHECK (year = CAST(substr(tx_date, 1, 4) AS INTEGER))
+);
+INSERT INTO transactions_v2 (id, tx_date, year, kind, counterparty, total, memo, created_at, updated_at)
+    SELECT id, tx_date, year, kind, counterparty, amount, memo, created_at, updated_at FROM transactions;
+
+CREATE TABLE transaction_lines (
+    id              INTEGER PRIMARY KEY,
+    transaction_id  INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+    line_no         INTEGER NOT NULL,
+    account_id      INTEGER NOT NULL REFERENCES accounts(id),
+    description     TEXT    NOT NULL DEFAULT '',   -- 摘要
+    amount          INTEGER NOT NULL CHECK (amount > 0),  -- 金額（円・税込）
+    business_ratio  INTEGER NOT NULL DEFAULT 100
+                    CHECK (business_ratio BETWEEN 0 AND 100), -- 事業割合（家事按分, %）
+    UNIQUE (transaction_id, line_no)
+);
+INSERT INTO transaction_lines (transaction_id, line_no, account_id, description, amount, business_ratio)
+    SELECT id, 1, account_id, description, amount, business_ratio FROM transactions;
+
+DROP INDEX idx_transactions_year;
+DROP TABLE transactions;
+ALTER TABLE transactions_v2 RENAME TO transactions;
+CREATE INDEX idx_transactions_year ON transactions(year, tx_date);
+CREATE INDEX idx_lines_tx ON transaction_lines(transaction_id);
 """
 
 
@@ -92,17 +139,54 @@ class Evidence:
 
 
 @dataclass
-class TransactionDraft:
-    """入力画面から渡される、保存前の取引。"""
+class LineDraft:
+    """保存前の明細1行。"""
 
-    tx_date: date
-    kind: Kind
     account_id: int
     amount: int
     description: str = ""
-    counterparty: str = ""
     business_ratio: int = 100
+
+
+@dataclass
+class TransactionDraft:
+    """入力画面から渡される、保存前の取引。
+
+    total を省略すると明細の合計を証憑の合計とみなす。
+    """
+
+    tx_date: date
+    kind: Kind
+    lines: list[LineDraft]
+    counterparty: str = ""
     memo: str = ""
+    total: int | None = None
+
+    @classmethod
+    def single(cls, tx_date: date, kind: Kind, account_id: int, amount: int, *,
+               description: str = "", counterparty: str = "", business_ratio: int = 100,
+               memo: str = "") -> "TransactionDraft":
+        """明細が1行だけの取引（レシート1枚に1品目）を作る。"""
+        return cls(tx_date, kind, [LineDraft(account_id, amount, description, business_ratio)],
+                   counterparty=counterparty, memo=memo)
+
+    def resolved_total(self) -> int:
+        return self.total if self.total is not None else sum(ln.amount for ln in self.lines)
+
+
+@dataclass(frozen=True)
+class Line:
+    id: int
+    line_no: int
+    account: Account
+    description: str
+    amount: int
+    business_ratio: int
+
+    @property
+    def booked_amount(self) -> int:
+        """収支内訳書に計上する金額（金額 × 事業割合、1円未満切り捨て）。"""
+        return booked_amount(self.amount, self.business_ratio)
 
 
 @dataclass(frozen=True)
@@ -110,18 +194,26 @@ class Transaction:
     id: int
     tx_date: date
     kind: Kind
-    account: Account
-    description: str
     counterparty: str
-    amount: int
-    business_ratio: int
+    total: int
     memo: str
+    lines: tuple[Line, ...]
     evidence: Evidence | None = field(default=None)
 
     @property
     def booked_amount(self) -> int:
-        """収支内訳書に計上する金額（総額 × 事業割合、1円未満切り捨て）。"""
-        return booked_amount(self.amount, self.business_ratio)
+        return sum(ln.booked_amount for ln in self.lines)
+
+    @property
+    def description(self) -> str:
+        """一覧表示用：明細の摘要をつないだもの。"""
+        return " ／ ".join(ln.description for ln in self.lines if ln.description)
+
+    @property
+    def account_label(self) -> str:
+        """一覧表示用：科目が1つならその名前、複数なら「〇〇 ほか」。"""
+        names = list(dict.fromkeys(ln.account.name for ln in self.lines))
+        return names[0] if len(names) == 1 else f"{names[0]} ほか{len(names) - 1}科目"
 
 
 def booked_amount(amount: int, business_ratio: int) -> int:
@@ -134,6 +226,15 @@ def file_sha256(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             h.update(chunk)
     return h.hexdigest()
+
+
+_UNSAFE = re.compile(r'[\\/:*?"<>|\s]+')
+
+
+def evidence_filename(tx_date: date, counterparty: str, total: int, digest: str, suffix: str) -> str:
+    """証憑の保存名。日付・取引先・金額で探せるようにする（例: 20261013_Amazon_8427_1a2b3c4d.pdf）。"""
+    name = _UNSAFE.sub("", counterparty)[:30] or "取引先なし"
+    return f"{tx_date:%Y%m%d}_{name}_{total}_{digest[:8]}{suffix.lower()}"
 
 
 def _now() -> str:
@@ -150,8 +251,9 @@ class Ledger:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.data_dir / self.DB_NAME)
         self.conn.row_factory = sqlite3.Row
-        self.conn.execute("PRAGMA foreign_keys = ON")
         self._migrate()
+        self.conn.execute("PRAGMA foreign_keys = ON")
+        self._accounts_cache: dict[int, Account] | None = None
 
     def close(self) -> None:
         self.conn.close()
@@ -174,7 +276,10 @@ class Ledger:
                         for i, a in enumerate(DEFAULT_ACCOUNTS)
                     ],
                 )
-                self.conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+                self.conn.execute("PRAGMA user_version = 1")
+        if version < 2:
+            # テーブルを作り直すため、外部キー検査は止めた状態で行う（呼び出し元で ON にする）
+            self.conn.executescript("BEGIN;" + _MIGRATE_V1_TO_V2 + "PRAGMA user_version = 2; COMMIT;")
 
     # ---------------------------------------------------------------- accounts
     def accounts(self, kind: Kind | None = None, *, include_auto: bool = True) -> list[Account]:
@@ -187,10 +292,12 @@ class Ledger:
         return result
 
     def account(self, account_id: int) -> Account:
-        row = self.conn.execute("SELECT * FROM accounts WHERE id = ?", (account_id,)).fetchone()
-        if row is None:
+        if self._accounts_cache is None:
+            self._accounts_cache = {a.id: a for a in self.accounts()}
+        a = self._accounts_cache.get(account_id)
+        if a is None:
             raise LedgerError(f"科目が見つかりません（id={account_id}）")
-        return self._account(row)
+        return a
 
     def add_account(self, name: str, category: Category) -> Account:
         """利用者独自の科目を追加する（収支内訳書の空欄に記入する科目）。"""
@@ -216,6 +323,7 @@ class Ledger:
                 )
         except sqlite3.IntegrityError as e:
             raise LedgerError(f"科目「{name}」はすでにあります。") from e
+        self._accounts_cache = None
         return self.account(cur.lastrowid)
 
     @staticmethod
@@ -256,14 +364,14 @@ class Ledger:
             with self.conn:
                 now = _now()
                 cur = self.conn.execute(
-                    "INSERT INTO transactions (tx_date, year, kind, account_id, description,"
-                    " counterparty, amount, business_ratio, memo, created_at, updated_at)"
-                    " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                    (*self._draft_values(draft), now, now),
+                    "INSERT INTO transactions (tx_date, year, kind, counterparty, total, memo,"
+                    " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (*self._header_values(draft), now, now),
                 )
                 tx_id = cur.lastrowid
+                self._insert_lines(tx_id, draft.lines)
                 if evidence_file is not None:
-                    stored = self._insert_evidence(tx_id, draft.tx_date, Path(evidence_file))
+                    stored = self._insert_evidence(tx_id, draft, Path(evidence_file))
         except Exception:
             if stored is not None and stored.exists():
                 stored.unlink()
@@ -275,11 +383,13 @@ class Ledger:
         self._validate(draft)
         with self.conn:
             self.conn.execute(
-                "UPDATE transactions SET tx_date = ?, year = ?, kind = ?, account_id = ?,"
-                " description = ?, counterparty = ?, amount = ?, business_ratio = ?, memo = ?,"
-                " updated_at = ? WHERE id = ?",
-                (*self._draft_values(draft), _now(), tx_id),
+                "UPDATE transactions SET tx_date = ?, year = ?, kind = ?, counterparty = ?,"
+                " total = ?, memo = ?, updated_at = ? WHERE id = ?",
+                (*self._header_values(draft), _now(), tx_id),
             )
+            self.conn.execute("DELETE FROM transaction_lines WHERE transaction_id = ?", (tx_id,))
+            self._insert_lines(tx_id, draft.lines)
+        self._rename_evidence(tx_id)
 
     def delete_transaction(self, tx_id: int) -> None:
         """取引を削除する。紐づいた証憑ファイルは _removed に退避する。"""
@@ -289,45 +399,76 @@ class Ledger:
             self.conn.execute("DELETE FROM transactions WHERE id = ?", (tx_id,))
 
     def _validate(self, draft: TransactionDraft) -> None:
-        if not isinstance(draft.amount, int) or draft.amount <= 0:
-            raise LedgerError("金額は1円以上の整数で入力してください。")
-        if not 0 <= draft.business_ratio <= 100:
-            raise LedgerError("事業割合は0〜100%で入力してください。")
-        account = self.account(draft.account_id)
-        if not draft.kind.allows(account.category):
+        if not draft.lines:
+            raise LedgerError("明細を1行以上入力してください。")
+        for i, ln in enumerate(draft.lines, start=1):
+            where = f"明細{i}行目：" if len(draft.lines) > 1 else ""
+            if not isinstance(ln.amount, int) or ln.amount <= 0:
+                raise LedgerError(f"{where}金額は1円以上の整数で入力してください。")
+            if not 0 <= ln.business_ratio <= 100:
+                raise LedgerError(f"{where}事業割合は0〜100%で入力してください。")
+            account = self.account(ln.account_id)
+            if not draft.kind.allows(account.category):
+                raise LedgerError(
+                    f"{where}取引分類「{draft.kind.label}」では科目「{account.name}」を選べません。"
+                )
+            if account.auto_only:
+                raise LedgerError(
+                    f"{where}「{account.name}」は固定資産台帳から自動で計算するため、"
+                    "取引としては入力できません。"
+                )
+        total = draft.resolved_total()
+        line_sum = sum(ln.amount for ln in draft.lines)
+        if total != line_sum:
             raise LedgerError(
-                f"取引分類「{draft.kind.label}」では科目「{account.name}」を選べません。"
-            )
-        if account.auto_only:
-            raise LedgerError(
-                f"「{account.name}」は固定資産台帳から自動で計算するため、取引としては入力できません。"
+                f"明細の合計（{line_sum:,}円）が証憑の合計（{total:,}円）と一致しません。"
+                f"差額は {total - line_sum:,}円 です。"
             )
 
     @staticmethod
-    def _draft_values(d: TransactionDraft) -> tuple:
+    def _header_values(d: TransactionDraft) -> tuple:
         return (
             d.tx_date.isoformat(),
             d.tx_date.year,
             d.kind.value,
-            d.account_id,
-            d.description.strip(),
             d.counterparty.strip(),
-            d.amount,
-            d.business_ratio,
+            d.resolved_total(),
             d.memo.strip(),
         )
 
+    def _insert_lines(self, tx_id: int, lines: list[LineDraft]) -> None:
+        self.conn.executemany(
+            "INSERT INTO transaction_lines (transaction_id, line_no, account_id, description,"
+            " amount, business_ratio) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (tx_id, i, ln.account_id, ln.description.strip(), ln.amount, ln.business_ratio)
+                for i, ln in enumerate(lines, start=1)
+            ],
+        )
+
     def _transaction(self, r: sqlite3.Row) -> Transaction:
+        line_rows = self.conn.execute(
+            "SELECT * FROM transaction_lines WHERE transaction_id = ? ORDER BY line_no", (r["id"],)
+        ).fetchall()
+        lines = tuple(
+            Line(
+                id=lr["id"],
+                line_no=lr["line_no"],
+                account=self.account(lr["account_id"]),
+                description=lr["description"],
+                amount=lr["amount"],
+                business_ratio=lr["business_ratio"],
+            )
+            for lr in line_rows
+        )
         return Transaction(
             id=r["id"],
             tx_date=date.fromisoformat(r["tx_date"]),
             kind=Kind(r["kind"]),
-            account=self.account(r["account_id"]),
-            description=r["description"],
             counterparty=r["counterparty"],
-            amount=r["amount"],
-            business_ratio=r["business_ratio"],
+            total=r["total"],
             memo=r["memo"],
+            lines=lines,
             evidence=self.evidence_for(r["id"]),
         )
 
@@ -353,7 +494,7 @@ class Ledger:
             with self.conn:
                 if tx.evidence is not None:
                     self._detach_evidence(tx_id)
-                stored = self._insert_evidence(tx_id, tx.tx_date, Path(file))
+                stored = self._insert_evidence(tx_id, tx, Path(file))
         except Exception:
             if stored is not None and stored.exists():
                 stored.unlink()
@@ -380,16 +521,21 @@ class Ledger:
             other = self.transaction(dup.transaction_id)
             raise LedgerError(
                 "同じファイルがすでに別の取引の証憑として登録されています"
-                f"（{other.tx_date.isoformat()} {other.account.name} {other.amount:,}円）。"
+                f"（{other.tx_date.isoformat()} {other.counterparty or other.account_label}"
+                f" {other.total:,}円）。"
             )
         return digest
 
-    def _insert_evidence(self, tx_id: int, tx_date: date, src: Path) -> Path:
+    def _evidence_relpath(self, tx: Transaction | TransactionDraft, digest: str, suffix: str) -> Path:
+        total = tx.total if isinstance(tx, Transaction) else tx.resolved_total()
+        return Path(self.EVIDENCE_DIR) / str(tx.tx_date.year) / evidence_filename(
+            tx.tx_date, tx.counterparty.strip(), total, digest, suffix
+        )
+
+    def _insert_evidence(self, tx_id: int, tx: Transaction | TransactionDraft, src: Path) -> Path:
         """証憑をコピーして DB に登録する。呼び出し側の DB トランザクション内で使う。"""
         digest = self._check_new_file(src)
-        rel = Path(self.EVIDENCE_DIR) / str(tx_date.year) / (
-            f"{tx_date.strftime('%Y%m%d')}-{digest[:12]}{src.suffix.lower()}"
-        )
+        rel = self._evidence_relpath(tx, digest, src.suffix)
         dest = self.data_dir / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(src, dest)
@@ -399,6 +545,28 @@ class Ledger:
             (tx_id, digest, rel.as_posix(), src.name, dest.stat().st_size, _now()),
         )
         return dest
+
+    def _rename_evidence(self, tx_id: int) -> None:
+        """取引の日付・取引先・金額が変わったら、証憑の保存名も合わせる。"""
+        tx = self.transaction(tx_id)
+        ev = tx.evidence
+        if ev is None:
+            return
+        old = self.evidence_path(ev)
+        rel = self._evidence_relpath(tx, ev.sha256, old.suffix)
+        if rel.as_posix() == ev.stored_path or not old.exists():
+            return
+        new = self.data_dir / rel
+        new.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(old), new)
+        try:
+            with self.conn:
+                self.conn.execute(
+                    "UPDATE evidences SET stored_path = ? WHERE id = ?", (rel.as_posix(), ev.id)
+                )
+        except Exception:
+            shutil.move(str(new), old)
+            raise
 
     def _detach_evidence(self, tx_id: int) -> None:
         ev = self.evidence_for(tx_id)

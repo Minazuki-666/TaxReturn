@@ -3,7 +3,7 @@ from datetime import date
 import pytest
 
 from taxreturn.core.accounts import Category, Kind
-from taxreturn.core.ledger import Ledger, LedgerError, TransactionDraft
+from taxreturn.core.ledger import Ledger, LedgerError, LineDraft, TransactionDraft
 
 
 @pytest.fixture
@@ -30,9 +30,7 @@ def acc(ledger, code):
 def draft(ledger, code="supplies", amount=1100, **kw):
     a = acc(ledger, code)
     kind = Kind.INCOME if a.category is Category.INCOME else Kind.EXPENSE
-    return TransactionDraft(
-        tx_date=kw.pop("tx_date", date(2026, 3, 15)), kind=kind, account_id=a.id, amount=amount, **kw
-    )
+    return TransactionDraft.single(kw.pop("tx_date", date(2026, 3, 15)), kind, a.id, amount, **kw)
 
 
 def test_default_accounts_follow_form_order(ledger):
@@ -55,10 +53,11 @@ def test_add_and_read_transaction(ledger):
         draft(ledger, description="プリンタ用紙", counterparty="文具店", business_ratio=100)
     )
     tx = ledger.transaction(tx_id)
-    assert tx.account.name == "消耗品費"
+    assert tx.account_label == "消耗品費"
     assert tx.description == "プリンタ用紙"
     assert tx.counterparty == "文具店"
-    assert tx.amount == 1100
+    assert tx.total == 1100
+    assert len(tx.lines) == 1
     assert tx.evidence is None
 
 
@@ -94,6 +93,7 @@ def test_evidence_is_copied_and_linked(ledger, receipt):
     stored = ledger.evidence_path(ev)
     assert stored.read_bytes() == b"receipt-1"
     assert stored.parent.name == "2026"
+    assert stored.name.startswith("20260315_取引先なし_1100_")
 
 
 def test_same_file_cannot_link_to_two_transactions(ledger, receipt):
@@ -167,6 +167,100 @@ def test_reopen_keeps_data(tmp_path):
     tx_id = lg.add_transaction(draft(lg))
     lg.close()
     lg2 = Ledger(tmp_path)
-    assert lg2.transaction(tx_id).amount == 1100
+    assert lg2.transaction(tx_id).total == 1100
     assert len(lg2.accounts()) == 22
     lg2.close()
+
+
+def test_multi_item_receipt_is_one_transaction(ledger, receipt):
+    """Amazon の注文のように、1枚の領収書に複数品目があるケース。"""
+    supplies = acc(ledger, "supplies").id
+    d = TransactionDraft(
+        tx_date=date(2026, 10, 13),
+        kind=Kind.EXPENSE,
+        counterparty="Amazon",
+        total=8427,
+        lines=[
+            LineDraft(supplies, 840, "プロテインシェイカー"),
+            LineDraft(supplies, 7587, "ワイヤレスイヤホン", business_ratio=50),
+        ],
+    )
+    tx_id = ledger.add_transaction(d, evidence_file=receipt("amazon.pdf"))
+    tx = ledger.transaction(tx_id)
+    assert tx.total == 8427
+    assert [ln.description for ln in tx.lines] == ["プロテインシェイカー", "ワイヤレスイヤホン"]
+    assert tx.booked_amount == 840 + 3793
+    assert tx.description == "プロテインシェイカー ／ ワイヤレスイヤホン"
+    assert ledger.evidence_path(tx.evidence).name.startswith("20261013_Amazon_8427_")
+
+
+def test_line_sum_must_match_total(ledger):
+    a = acc(ledger, "supplies").id
+    d = TransactionDraft(date(2026, 1, 1), Kind.EXPENSE, [LineDraft(a, 800), LineDraft(a, 100)], total=1000)
+    with pytest.raises(LedgerError, match="差額は 100円"):
+        ledger.add_transaction(d)
+
+
+def test_account_label_for_mixed_accounts(ledger):
+    d = TransactionDraft(
+        date(2026, 1, 1), Kind.EXPENSE,
+        [LineDraft(acc(ledger, "supplies").id, 800), LineDraft(acc(ledger, "shipping").id, 400)],
+    )
+    tx = ledger.transaction(ledger.add_transaction(d))
+    assert tx.account_label == "消耗品費 ほか1科目"
+    assert tx.total == 1200
+
+
+def test_update_replaces_lines_and_renames_evidence(ledger, receipt):
+    tx_id = ledger.add_transaction(draft(ledger, counterparty="文具店"), evidence_file=receipt())
+    a = acc(ledger, "supplies").id
+    d = TransactionDraft(date(2026, 4, 1), Kind.EXPENSE, [LineDraft(a, 500), LineDraft(a, 700)],
+                         counterparty="Amazon")
+    ledger.update_transaction(tx_id, d)
+    tx = ledger.transaction(tx_id)
+    assert [ln.amount for ln in tx.lines] == [500, 700]
+    path = ledger.evidence_path(tx.evidence)
+    assert path.exists() and path.name.startswith("20260401_Amazon_1200_")
+    assert len(list(path.parent.iterdir())) == 1
+
+
+def test_unsafe_characters_removed_from_filename(ledger, receipt):
+    tx_id = ledger.add_transaction(draft(ledger, counterparty='A/B: "C" 店'), evidence_file=receipt())
+    name = ledger.evidence_path(ledger.transaction(tx_id).evidence).name
+    assert name.startswith("20260315_ABC店_1100_")
+
+
+def test_migrates_v1_database(tmp_path):
+    """ステップ1初版（明細なし）のデータを開くと、明細1行の取引に変換される。"""
+    import sqlite3
+
+    from taxreturn.core import ledger as mod
+
+    conn = sqlite3.connect(tmp_path / "ledger.sqlite3")
+    conn.executescript(mod._SCHEMA_V1)
+    conn.execute(
+        "INSERT INTO accounts (code, name, category, auto_only, is_system, sort_order)"
+        " VALUES ('supplies', '消耗品費', 'expense', 0, 1, 10)"
+    )
+    conn.execute(
+        "INSERT INTO transactions (tx_date, year, kind, account_id, description, counterparty,"
+        " amount, business_ratio, memo, created_at, updated_at)"
+        " VALUES ('2026-02-01', 2026, 'expense', 1, '用紙', '文具店', 3300, 50, 'm', 'x', 'x')"
+    )
+    conn.execute(
+        "INSERT INTO evidences (transaction_id, sha256, stored_path, original_name, size, added_at)"
+        " VALUES (1, 'abc', 'evidence/2026/x.jpg', 'x.jpg', 1, 'x')"
+    )
+    conn.execute("PRAGMA user_version = 1")
+    conn.commit()
+    conn.close()
+
+    lg = Ledger(tmp_path)
+    tx = lg.transaction(1)
+    assert (tx.total, tx.counterparty, tx.memo) == (3300, "文具店", "m")
+    assert [(ln.account.name, ln.description, ln.amount, ln.business_ratio) for ln in tx.lines] == [
+        ("消耗品費", "用紙", 3300, 50)
+    ]
+    assert tx.evidence is not None and tx.evidence.sha256 == "abc"
+    assert lg.conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    lg.close()
