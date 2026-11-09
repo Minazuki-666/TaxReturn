@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
 from taxreturn.core.accounts import Category, Kind
 from taxreturn.core.depreciation import SMALL_ASSET_LIMIT
 from taxreturn.core import receipt_reader
+from taxreturn.core.tax_return import salary_word
 from taxreturn.core.ledger import (
     EVIDENCE_SUFFIXES,
     Ledger,
@@ -42,6 +43,26 @@ from taxreturn.ui.widgets import DropZone, Segment, button, label, repolish
 
 EVIDENCE_FILTER = "証憑ファイル (" + " ".join(f"*{x}" for x in sorted(EVIDENCE_SUFFIXES)) + ")"
 MAX_YEN = 2_000_000_000
+SALARY_HINT = ("TA・RA・アルバイトなどの給与は、ここ（帳簿の収入）ではなく「確定申告書」画面の源泉徴収票に入れます。"
+               "帳簿に入れると雑所得などの収入になり、給与所得控除が引かれません。")
+
+
+def ask_salary(parent: QWidget, word: str) -> str:
+    """給与らしい収入を保存しようとしたときに確かめる。"slip"（源泉徴収票へ）/ "save" / "cancel" を返す。"""
+    box = QMessageBox(parent)
+    box.setIcon(QMessageBox.Warning)
+    box.setWindowTitle("給与ではありませんか？")
+    box.setText(f"「{word}」とあるため、給与（TA・RA・アルバイトなど）のようです。")
+    box.setInformativeText(
+        "給与は帳簿の収入ではなく、源泉徴収票として入力します（給与所得控除が引かれます）。\n"
+        "給与ではない収入（研究奨励費・謝金・原稿料など）なら、このまま保存してください。")
+    slip = box.addButton("源泉徴収票として入力", QMessageBox.AcceptRole)
+    save = box.addButton("このまま保存", QMessageBox.DestructiveRole)
+    box.addButton("キャンセル", QMessageBox.RejectRole)
+    box.setDefaultButton(slip)
+    box.exec()
+    clicked = box.clickedButton()
+    return "slip" if clicked is slip else "save" if clicked is save else "cancel"
 
 # 明細行の列幅（見出しと行で揃える）
 W_ACCOUNT, W_AMOUNT, W_RATIO, W_BOOKED, W_REMOVE = 170, 130, 84, 96, 32
@@ -183,6 +204,8 @@ class TransactionDialog(QDialog):
         self._read_signals.failed.connect(self._on_read_failed)
         self.reading = False
         self.saved_id: int | None = None
+        # 「源泉徴収票として入力」を選んで閉じたとき True。呼び出し元が源泉徴収票の入力を開く
+        self.salary_requested = False
         self.rows: list[LineRow] = []
         # 証憑の変更内容: None=変更なし / Path=新しいファイル / "remove"=外す
         self._evidence_change: Path | str | None = None
@@ -209,6 +232,19 @@ class TransactionDialog(QDialog):
         top.addLayout(_field("証憑の合計（税込）", self.total_spin), 1, 1)
         top.setColumnStretch(0, 1)
         top.setColumnStretch(1, 1)
+
+        # ---- 収入を選んだときの、給与の入れ先の案内
+        self.salary_hint = QWidget()
+        sh = QHBoxLayout(self.salary_hint)
+        sh.setContentsMargins(0, 8, 0, 0)
+        self.salary_hint_label = label(SALARY_HINT, "statusChip")
+        self.salary_hint_label.setWordWrap(True)
+        self.salary_button = button("源泉徴収票の入力へ", "ghost",
+                                    tooltip="この画面を閉じて、確定申告書の画面で源泉徴収票を追加します")
+        self.salary_button.clicked.connect(self.switch_to_salary)
+        sh.addWidget(self.salary_hint_label, 1)
+        sh.addWidget(self.salary_button)
+        self.salary_hint.setVisible(False)
 
         # ---- 明細
         self.add_line_button = button("＋ 明細を追加", "ghost",
@@ -298,6 +334,7 @@ class TransactionDialog(QDialog):
         layout.addWidget(self.read_status)
         layout.addSpacing(12)
         layout.addLayout(top)
+        layout.addWidget(self.salary_hint)
         layout.addSpacing(18)
         layout.addLayout(lines_head)
         layout.addSpacing(4)
@@ -310,7 +347,7 @@ class TransactionDialog(QDialog):
         layout.addSpacing(18)
         layout.addLayout(footer)
 
-        self.kind_segment.changed.connect(lambda _: self._reload_accounts())
+        self.kind_segment.changed.connect(lambda _: self._on_kind_changed())
         self.date_edit.dateChanged.connect(self._on_date_changed)
         self.total_spin.valueChanged.connect(self._on_total_changed)
 
@@ -349,6 +386,22 @@ class TransactionDialog(QDialog):
     def _on_date_changed(self, d) -> None:
         if self.rows and d.year() != self.rows[0].year:
             self._reload_accounts()
+
+    def _on_kind_changed(self, salary: bool = False) -> None:
+        self._reload_accounts()
+        income = self.kind() is Kind.INCOME
+        self.salary_hint.setVisible(income or salary)
+        self.salary_hint_label.setProperty("tone", "warn" if salary else "")
+        repolish(self.salary_hint_label)
+
+    def switch_to_salary(self) -> None:
+        """取引は保存せずに閉じ、源泉徴収票の入力に切り替える（証憑のファイルは引き継ぐ）。"""
+        self.salary_requested = True
+        self.reject()
+
+    def salary_file(self) -> Path | None:
+        """源泉徴収票の読み取りに引き継ぐファイル（この画面で新しく選んだもの）。"""
+        return self._evidence_change if isinstance(self._evidence_change, Path) else None
 
     def _reload_accounts(self) -> None:
         for row in self.rows:
@@ -525,7 +578,11 @@ class TransactionDialog(QDialog):
         self.apply_draft(draft)
         notes = "・".join(draft.notes)
         text = "読み取った内容を入れました。保存する前に確認してください。"
+        if draft.salary:
+            notes = "給与の源泉徴収票・明細のようです。給与は「源泉徴収票の入力へ」から入れてください" + (
+                f"・{notes}" if notes else "")
         self._show_read_status(text + (f"　⚠️ {notes}" if notes else ""), "warn" if notes else "ok")
+        self._on_kind_changed(salary=draft.salary)
 
     def apply_draft(self, draft: receipt_reader.ReceiptDraft) -> None:
         """読み取り結果を入力欄に入れる（保存はしない）。"""
@@ -597,6 +654,19 @@ class TransactionDialog(QDialog):
             QMessageBox.warning(self, "保存できません", "証憑の合計金額を入力してください。")
             self.total_spin.setFocus()
             return
+        if self.kind() is Kind.INCOME:
+            word = salary_word(self.counterparty_edit.text(), self.memo_edit.text(),
+                               *(r.description_edit.text() for r in self.rows))
+            # 編集で、以前に「このまま保存」を選んだ取引の言葉が変わっていなければ、もう聞かない
+            asked = self.tx is not None and self.tx.kind is Kind.INCOME and word == salary_word(
+                self.tx.counterparty, self.tx.memo, *(ln.description for ln in self.tx.lines))
+            if word and not asked:
+                answer = ask_salary(self, word)
+                if answer == "slip":
+                    self.switch_to_salary()
+                    return
+                if answer != "save":
+                    return
         try:
             if self.tx is None:
                 evidence = change if isinstance(change, Path) else None

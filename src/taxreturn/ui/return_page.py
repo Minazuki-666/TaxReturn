@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import Qt
+import threading
+from collections.abc import Callable
+from pathlib import Path
+
+from PySide6.QtCore import QObject, Qt, Signal
 from PySide6.QtWidgets import (
     QDialog,
     QFileDialog,
@@ -20,12 +24,15 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from taxreturn.core import tax_return
+from taxreturn.core import receipt_reader, tax_return
 from taxreturn.core.accounts import IncomeType
 from taxreturn.core.export import return_to_html, write_return_csv
-from taxreturn.core.ledger import Ledger, LedgerError, SalarySlip
+from taxreturn.core.ledger import Ledger, LedgerError, SalarySlip, is_evidence_suffix
 from taxreturn.ui.statement_page import _table, _yen_spin, html_to_pdf
-from taxreturn.ui.widgets import AmountLabel, Card, Segment, button, label, repolish, yen
+from taxreturn.ui.transaction_dialog import EVIDENCE_FILTER
+from taxreturn.ui.widgets import AmountLabel, Card, DropZone, Segment, button, label, repolish, yen
+ReaderFactory = Callable[[], "receipt_reader.ReceiptReader | None"]
+
 
 INCOME_TYPE_HELP = {
     IncomeType.MISC_OTHER: "研究奨励費（JST SPRING・大学のフェローシップなど）は、JST・大学の案内で雑所得とされています。"
@@ -35,20 +42,50 @@ INCOME_TYPE_HELP = {
 }
 
 
+class _ReadSignals(QObject):
+    """別スレッドの読み取り結果を画面のスレッドに届ける。"""
+
+    done = Signal(object)
+    failed = Signal(str)
+
+
 class SalarySlipDialog(QDialog):
-    """源泉徴収票1枚ぶんの入力。"""
+    """源泉徴収票1枚ぶんの入力。写真・PDF から読み取って下書きを入れることもできる。"""
 
     def __init__(self, ledger: Ledger, year: int, slip: SalarySlip | None = None,
-                 parent: QWidget | None = None):
+                 parent: QWidget | None = None, reader_factory: ReaderFactory | None = None,
+                 file: Path | None = None):
         super().__init__(parent)
         self.ledger = ledger
         self.year = year
         self.slip = slip
         self.saved_id: int | None = None
+        self.reader_factory = reader_factory or (lambda: receipt_reader.default_reader(ledger.data_dir))
+        self.file: Path | None = None
+        self.reading = False
+        # 親を持たせない：読み取り中にダイアログを閉じても、別スレッドからの通知先が消えないように
+        self._read_signals = _ReadSignals()
+        self._read_signals.done.connect(self._on_read_done)
+        self._read_signals.failed.connect(self._on_read_failed)
         self.setWindowTitle("源泉徴収票の編集" if slip else "源泉徴収票を追加")
-        self.setMinimumWidth(520)
+        self.setMinimumWidth(560)
+        self.setAcceptDrops(True)
+
+        # ---- 写真・PDF から読み取る
+        self.drop_zone = DropZone()
+        self.drop_zone.clicked.connect(self._pick_file)
+        self.drop_zone.file_dropped.connect(self.set_file)
+        self.read_button = button("✨ 読み取って入力", "primary",
+                                  tooltip="源泉徴収票の写真・PDF から支払者・支払金額・源泉徴収税額などを読み取ります")
+        self.read_button.clicked.connect(lambda: self.read_file())
+        self.drop_zone.trailing.addWidget(self.read_button)
+        self.read_status = label("", "statusChip")
+        self.read_status.setWordWrap(True)
+        self.read_status.hide()
+        self._update_file()
 
         self.payer_edit = QLineEdit(placeholderText="例：北海道大学（TA）")
+        self.payer_ref_edit = QLineEdit(placeholderText="例：1234567890123（13桁）、または 札幌市北区北8条西5丁目")
         self.payment_spin = _yen_spin()
         self.payment_spin.setObjectName("amount")
         self.withholding_spin = _yen_spin()
@@ -61,7 +98,9 @@ class SalarySlipDialog(QDialog):
         grid = QGridLayout()
         grid.setHorizontalSpacing(14)
         grid.setVerticalSpacing(6)
-        rows = (("支払者（勤務先）", self.payer_edit), ("支払金額", self.payment_spin),
+        rows = (("支払者（勤務先）の名称", self.payer_edit),
+                ("支払者の法人番号又は所在地（第二表に書きます）", self.payer_ref_edit),
+                ("支払金額", self.payment_spin),
                 ("源泉徴収税額", self.withholding_spin), ("社会保険料等の金額", self.social_spin),
                 ("メモ", self.memo_edit))
         for i, (title, w) in enumerate(rows):
@@ -82,9 +121,14 @@ class SalarySlipDialog(QDialog):
         lay.setContentsMargins(26, 22, 26, 20)
         lay.setSpacing(8)
         lay.addWidget(label(f"{year}年分 給与所得の源泉徴収票", "pageTitle"))
-        lay.addWidget(label("勤務先（TA・RA・アルバイトなど）ごとに1枚ずつ入力します。"
-                            "金額は源泉徴収票の同じ名前の欄をそのまま写してください。", "cardHint"))
+        sub = label("勤務先（TA・RA・アルバイトなど）ごとに1枚ずつ入力します。"
+                    "金額は源泉徴収票の同じ名前の欄をそのまま写してください。", "cardHint")
+        sub.setWordWrap(True)
+        lay.addWidget(sub)
         lay.addSpacing(8)
+        lay.addWidget(self.drop_zone)
+        lay.addWidget(self.read_status)
+        lay.addSpacing(4)
         lay.addLayout(grid)
         lay.addSpacing(12)
         lay.addLayout(footer)
@@ -95,11 +139,112 @@ class SalarySlipDialog(QDialog):
             self.withholding_spin.setValue(slip.withholding)
             self.social_spin.setValue(slip.social_insurance)
             self.memo_edit.setText(slip.memo)
+            self.payer_ref_edit.setText(slip.payer_ref)
+        if file is not None:
+            self.set_file(Path(file))
+            self.read_file(quiet_if_unset=True)
 
+    # ------------------------------------------------------------ 読み取り
+    def _update_file(self) -> None:
+        if self.file is not None:
+            self.drop_zone.set_file(self.file.name, "読み取りに使うだけで、ファイルは保存しません")
+        else:
+            self.drop_zone.set_file(None, "源泉徴収票の写真か PDF をドロップすると読み取れます（任意）")
+            self.drop_zone.title.setText("ここに源泉徴収票をドロップ")
+        self.read_button.setVisible(self.file is not None)
+        self.read_button.setEnabled(self.file is not None and not self.reading)
+
+    def _show_read_status(self, text: str, tone: str | None) -> None:
+        self.read_status.setText(text)
+        self.read_status.setProperty("tone", tone or "")
+        repolish(self.read_status)
+        self.read_status.setVisible(bool(text))
+
+    def _pick_file(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(self, "源泉徴収票のファイルを選択", "", EVIDENCE_FILTER)
+        if path:
+            self.set_file(Path(path))
+
+    def set_file(self, path: Path) -> None:
+        if not is_evidence_suffix(path):
+            self._show_read_status(
+                f"この種類のファイル（{path.suffix or '拡張子なし'}）は読み取れません。"
+                "写真（JPEG・PNG・HEIC など）か PDF にしてください。", "warn")
+            return
+        self.file = path
+        self._update_file()
+
+    def dragEnterEvent(self, event):  # noqa: N802 (Qt の命名)
+        urls = event.mimeData().urls()
+        if len(urls) == 1 and urls[0].isLocalFile():
+            event.acceptProposedAction()
+
+    def dropEvent(self, event):  # noqa: N802
+        self.set_file(Path(event.mimeData().urls()[0].toLocalFile()))
+        event.acceptProposedAction()
+
+    def read_file(self, quiet_if_unset: bool = False) -> None:
+        """源泉徴収票を別スレッドで読み取り、終わったら入力欄に入れる（保存はしない）。"""
+        if self.file is None or self.reading:
+            return
+        try:
+            reader = self.reader_factory()
+        except Exception as e:  # noqa: BLE001  設定の読み込み失敗なども画面に出す
+            self._show_read_status(f"読み取りの準備に失敗しました：{e}", "warn")
+            return
+        if reader is None:
+            if not quiet_if_unset:
+                self._show_read_status(
+                    "読み取りには AI の設定が必要です。左下の「設定」で使う AI を登録してください。", "warn")
+            return
+        self.reading = True
+        self.read_button.setText("読み取り中…")
+        self._update_file()
+        self._show_read_status("源泉徴収票を読み取っています（数秒〜数十秒かかります）", None)
+        path, signals = self.file, self._read_signals
+
+        def work() -> None:
+            try:
+                signals.done.emit(reader.read_slip(path))
+            except receipt_reader.ReadError as e:
+                signals.failed.emit(str(e))
+            except Exception as e:  # noqa: BLE001  想定外の失敗も画面に出して入力を続けられるようにする
+                signals.failed.emit(f"読み取りに失敗しました（{type(e).__name__}: {e}）")
+
+        threading.Thread(target=work, daemon=True).start()
+
+    def _finish_reading(self) -> None:
+        self.reading = False
+        self.read_button.setText("✨ 読み取って入力")
+        self._update_file()
+
+    def _on_read_failed(self, message: str) -> None:
+        self._finish_reading()
+        self._show_read_status(message, "warn")
+
+    def _on_read_done(self, draft: receipt_reader.SlipDraft) -> None:
+        self._finish_reading()
+        self.apply_draft(draft)
+        notes = list(draft.notes)
+        if draft.year is not None and draft.year != self.year:
+            notes.insert(0, f"{draft.year}年分の源泉徴収票のようです（いまは {self.year}年分を入力中）")
+        text = "読み取った内容を入れました。保存する前に源泉徴収票と見比べてください。"
+        self._show_read_status(text + (f"　⚠️ {'・'.join(notes)}" if notes else ""), "warn" if notes else "ok")
+
+    def apply_draft(self, draft: receipt_reader.SlipDraft) -> None:
+        if draft.payer:
+            self.payer_edit.setText(draft.payer)
+        if draft.payer_ref:
+            self.payer_ref_edit.setText(draft.payer_ref)
+        self.payment_spin.setValue(draft.payment)
+        self.withholding_spin.setValue(draft.withholding)
+        self.social_spin.setValue(draft.social_insurance)
+
+    # ------------------------------------------------------------------ save
     def _save(self) -> None:
         s = SalarySlip(self.slip.id if self.slip else None, self.year, self.payer_edit.text(),
                        self.payment_spin.value(), self.withholding_spin.value(), self.social_spin.value(),
-                       self.memo_edit.text().strip())
+                       self.memo_edit.text().strip(), self.payer_ref_edit.text())
         try:
             if s.id is None:
                 self.saved_id = self.ledger.add_salary_slip(s)
@@ -195,13 +340,14 @@ class ReturnPage(QWidget):
             self.slip_table.horizontalHeaderItem(j).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.slip_table.doubleClicked.connect(lambda _: self.edit_slip())
         self.add_slip_button = button("＋  源泉徴収票を追加", "primary")
-        self.add_slip_button.clicked.connect(self.add_slip)
+        self.add_slip_button.clicked.connect(lambda: self.add_slip())
         self.edit_slip_button = button("編集")
         self.edit_slip_button.clicked.connect(self.edit_slip)
         self.delete_slip_button = button("削除", "danger")
         self.delete_slip_button.clicked.connect(self.delete_slip)
-        self.slip_empty = label("給与（TA・RA・アルバイトなど）がある場合は、勤務先から受け取った源泉徴収票を入力します。",
-                                "muted")
+        self.slip_empty = label("給与（TA・RA・アルバイトなど）は「取引」ではなくここに、勤務先から受け取った源泉徴収票を"
+                                "入力します。源泉徴収票の写真・PDF から読み取ることもできます。", "muted")
+        self.slip_empty.setWordWrap(True)
         slips = Card()
         pl = QVBoxLayout(slips)
         pl.setContentsMargins(18, 14, 18, 12)
@@ -320,9 +466,10 @@ class ReturnPage(QWidget):
         self.result_box.addWidget(label("第二表", "pageSubtitle"))
         card, cl = _card("所得の内訳（所得税及び復興特別所得税の源泉徴収税額）")
         if r.details:
-            cl.addWidget(_table(["所得の種類", "種目", "給与などの支払者", "収入金額", "源泉徴収税額"],
-                                [[d.kind, d.item, d.payer, d.revenue, d.withholding] for d in r.details],
-                                {3, 4}))
+            cl.addWidget(_table(["所得の種類", "種目", "給与などの支払者", "法人番号又は所在地", "収入金額", "源泉徴収税額"],
+                                [[d.kind, d.item, d.payer, d.payer_ref, d.revenue, d.withholding]
+                                 for d in r.details],
+                                {4, 5}))
         else:
             empty = label("記入する所得はありません", "muted")
             empty.setContentsMargins(12, 4, 0, 6)
@@ -361,8 +508,8 @@ class ReturnPage(QWidget):
             return None
         return self.slip_table.item(rows[0].row(), 0).data(Qt.UserRole)
 
-    def add_slip(self) -> int | None:
-        dlg = SalarySlipDialog(self.ledger, self.year, parent=self)
+    def add_slip(self, file: Path | None = None) -> int | None:
+        dlg = SalarySlipDialog(self.ledger, self.year, parent=self, file=file)
         if dlg.exec() == QDialog.Accepted:
             self.refresh(self.year)
             return dlg.saved_id

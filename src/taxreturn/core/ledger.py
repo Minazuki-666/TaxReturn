@@ -27,6 +27,7 @@ import hashlib
 import re
 import shutil
 import sqlite3
+import unicodedata
 from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
@@ -42,7 +43,7 @@ from taxreturn.core.accounts import (
     Kind,
 )
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 
 _SCHEMA_V1 = """
 CREATE TABLE accounts (
@@ -190,6 +191,11 @@ CREATE TABLE salary_slips (
 CREATE INDEX idx_salary_year ON salary_slips(year);
 """
 
+# v6: 確定申告書 第二表の「所得の内訳」に書く、給与の支払者の法人番号又は所在地
+_MIGRATE_V5_TO_V6 = """
+ALTER TABLE salary_slips ADD COLUMN payer_ref TEXT NOT NULL DEFAULT '';
+"""
+
 DEFAULT_INCOME_TYPE = IncomeType.MISC_OTHER
 
 
@@ -215,6 +221,14 @@ class SalarySlip:
     withholding: int = 0  # 源泉徴収税額
     social_insurance: int = 0  # 社会保険料等の金額
     memo: str = ""
+    payer_ref: str = ""  # 支払者の法人番号（13桁）又は所在地。第二表の「所得の内訳」に書く
+
+
+def normalize_payer_ref(text: str) -> str:
+    """法人番号又は所在地を整える。数字だけ（全角・ハイフン・空白まじりも可）なら半角の数字にする。"""
+    t = (text or "").strip()
+    digits = unicodedata.normalize("NFKC", t).replace("-", "").replace(" ", "")
+    return digits if digits.isdigit() else t
 
 
 class LedgerError(Exception):
@@ -488,6 +502,8 @@ class Ledger:
             self.conn.executescript(
                 "BEGIN;" + _MIGRATE_V4_TO_V5 + seeds + "PRAGMA user_version = 5; COMMIT;"
             )
+        if version < 6:
+            self.conn.executescript("BEGIN;" + _MIGRATE_V5_TO_V6 + "PRAGMA user_version = 6; COMMIT;")
 
     # ---------------------------------------------------------------- accounts
     def accounts(self, kind: Kind | None = None, *, include_auto: bool = True,
@@ -884,7 +900,7 @@ class Ledger:
             "SELECT * FROM salary_slips WHERE year = ? ORDER BY payment DESC, id", (year,)
         ).fetchall()
         return [SalarySlip(r["id"], r["year"], r["payer"], r["payment"], r["withholding"],
-                           r["social_insurance"], r["memo"]) for r in rows]
+                           r["social_insurance"], r["memo"], r["payer_ref"]) for r in rows]
 
     def salary_slip(self, slip_id: int) -> SalarySlip:
         for_year = self.conn.execute("SELECT year FROM salary_slips WHERE id = ?", (slip_id,)).fetchone()
@@ -902,6 +918,9 @@ class Ledger:
             raise LedgerError("支払金額を入力してください。")
         if s.withholding > s.payment or s.social_insurance > s.payment:
             raise LedgerError("源泉徴収税額・社会保険料等の金額が支払金額を超えています。")
+        ref = normalize_payer_ref(s.payer_ref)
+        if ref.isdigit() and len(ref) != 13:
+            raise LedgerError("法人番号は13桁の数字です。法人番号がわからない場合は、支払者の所在地（住所）を入力してください。")
 
     def add_salary_slip(self, s: SalarySlip) -> int:
         self._check_slip(s)
@@ -909,8 +928,9 @@ class Ledger:
         with self.conn:
             cur = self.conn.execute(
                 "INSERT INTO salary_slips (year, payer, payment, withholding, social_insurance, memo,"
-                " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (s.year, s.payer.strip(), s.payment, s.withholding, s.social_insurance, s.memo, now, now),
+                " payer_ref, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (s.year, s.payer.strip(), s.payment, s.withholding, s.social_insurance, s.memo,
+                 normalize_payer_ref(s.payer_ref), now, now),
             )
         return cur.lastrowid
 
@@ -921,9 +941,9 @@ class Ledger:
         with self.conn:
             self.conn.execute(
                 "UPDATE salary_slips SET year = ?, payer = ?, payment = ?, withholding = ?,"
-                " social_insurance = ?, memo = ?, updated_at = ? WHERE id = ?",
+                " social_insurance = ?, memo = ?, payer_ref = ?, updated_at = ? WHERE id = ?",
                 (s.year, s.payer.strip(), s.payment, s.withholding, s.social_insurance, s.memo,
-                 _now(), s.id),
+                 normalize_payer_ref(s.payer_ref), _now(), s.id),
             )
 
     def delete_salary_slip(self, slip_id: int) -> None:

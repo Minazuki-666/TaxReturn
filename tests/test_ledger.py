@@ -265,7 +265,7 @@ def test_migrates_v1_database(tmp_path):
     ]
     assert tx.evidence is not None and tx.evidence.sha256 == "abc"
     assert lg.conn.execute("PRAGMA foreign_key_check").fetchall() == []
-    assert lg.conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert lg.conn.execute("PRAGMA user_version").fetchone()[0] == 6
     assert "固定資産の購入" in [a.name for a in lg.accounts()]
     lg.close()
 
