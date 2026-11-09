@@ -91,6 +91,7 @@ def test_remove_line_returns_to_single(qtbot, ledger):
 
 def test_edit_loads_lines(qtbot, ledger):
     dlg = TransactionDialog(ledger)
+    qtbot.addWidget(dlg)
     fill(dlg, amount=1000)
     set_row(dlg.rows[0], amount=400)
     set_row(dlg.add_line(), account="荷造運賃", description="送料")
@@ -136,6 +137,7 @@ def test_duplicate_evidence_shows_error_and_keeps_dialog(qtbot, ledger, tmp_path
 
 def test_main_window_lists_and_summarises(qtbot, ledger):
     dlg = TransactionDialog(ledger)
+    qtbot.addWidget(dlg)
     fill(dlg)
     dlg._save()
     win = MainWindow(ledger)
@@ -149,6 +151,7 @@ def test_main_window_lists_and_summarises(qtbot, ledger):
 
 def test_main_window_shows_multi_line(qtbot, ledger):
     dlg = TransactionDialog(ledger)
+    qtbot.addWidget(dlg)
     fill(dlg, amount=1000, counterparty="Amazon")
     set_row(dlg.rows[0], description="シェイカー", amount=400)
     set_row(dlg.add_line(), account="荷造運賃", description="送料")
@@ -165,6 +168,7 @@ def test_main_window_shows_multi_line(qtbot, ledger):
 def test_search_and_kind_filter(qtbot, ledger):
     for account, desc in (("消耗品費", "コピー用紙"), ("通信費", "携帯電話")):
         dlg = TransactionDialog(ledger)
+        qtbot.addWidget(dlg)
         fill(dlg, account=account)
         dlg.rows[0].description_edit.setText(desc)
         dlg._save()

@@ -48,6 +48,9 @@ def main(argv: list[str] | None = None) -> int:
     try:
         return app.exec()
     finally:
+        # QApplication より先に画面を破棄しておく（終了時のクラッシュ防止）
+        window.deleteLater()
+        del window
         ledger.close()
 
 
