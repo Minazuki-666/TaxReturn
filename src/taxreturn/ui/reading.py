@@ -14,7 +14,7 @@ from PySide6.QtGui import QDragEnterEvent, QDropEvent
 from PySide6.QtWidgets import QLabel
 
 from taxreturn.core import receipt_reader
-from taxreturn.core.ledger import EVIDENCE_SUFFIXES, is_evidence_suffix
+from taxreturn.core.evidence_files import EVIDENCE_SUFFIXES, is_evidence_suffix
 from taxreturn.ui.widgets import repolish
 
 ReaderFactory = Callable[[], "receipt_reader.ReceiptReader | None"]

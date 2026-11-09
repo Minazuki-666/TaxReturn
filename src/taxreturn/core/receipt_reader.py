@@ -34,7 +34,7 @@ from types import SimpleNamespace
 from typing import Callable, Protocol
 
 from taxreturn.core.accounts import Category, Kind
-from taxreturn.core.ledger import Account
+from taxreturn.core.models import Account
 
 # 2026-11 の比較で正答率・速さ・費用の釣り合いが最もよかった。最新版を選べなかったときにも使う
 DEFAULT_MODEL = "claude-sonnet-5-5"
