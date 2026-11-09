@@ -259,6 +259,20 @@ class DropZone(QFrame):
         e.acceptProposedAction()
 
 
+def empty_state(icon: str, title: str, text: str, *, wrap: bool = False) -> QWidget:
+    """一覧が空のときに出す案内（大きな絵文字・見出し・説明を中央に）。"""
+    w = QWidget()
+    lay = QVBoxLayout(w)
+    lay.addStretch(1)
+    icon_label = label(icon)
+    icon_label.setStyleSheet("font-size: 36px;")
+    for lb in (icon_label, label(title, "sectionTitle"), label(text, "muted", wrap=wrap)):
+        lb.setAlignment(Qt.AlignCenter)
+        lay.addWidget(lb)
+    lay.addStretch(1)
+    return w
+
+
 def styled_table(row_height: int = 44):
     """一覧用の表（罫線なし・行選択・編集不可）。"""
     from PySide6.QtWidgets import QAbstractItemView, QTableView

@@ -73,8 +73,8 @@ def test_pages_and_breakdown(qtbot, ledger):
     win = MainWindow(ledger)
     qtbot.addWidget(win)
     win.year_combo.setCurrentIndex(win.year_combo.findData(2026))
-    assert win.expense_card.value.text() == "¥20,000"
-    assert "減価償却費 ¥15,625" in win.expense_card.hint.text()
+    assert win.transactions_page.expense_card.value.text() == "¥20,000"
+    assert "減価償却費 ¥15,625" in win.transactions_page.expense_card.hint.text()
 
     win.set_page(win.PAGE_ASSETS)
     assert win.title.text() == "固定資産"

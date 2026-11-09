@@ -70,6 +70,13 @@ class BreakdownRowWidget(QFrame):
 
 
 class BreakdownPage(QWidget):
+    add_label: str | None = None
+    exportable = False
+
+    @staticmethod
+    def subtitle(year: int) -> str:
+        return f"{year}年分の経費を科目ごとに集計"
+
     def __init__(self, ledger: Ledger, parent: QWidget | None = None):
         super().__init__(parent)
         self.ledger = ledger

@@ -157,10 +157,10 @@ def test_main_window_lists_and_summarises(qtbot, ledger):
     win = MainWindow(ledger)
     qtbot.addWidget(win)
     win.year_combo.setCurrentIndex(win.year_combo.findData(2026))
-    assert win.model.rowCount() == 1
-    assert win.expense_card.value.text() == "¥1,100"
-    assert win.evidence_card.value.text() == "0 / 1 件"
-    assert "未添付が 1 件" in win.evidence_card.hint.text()
+    assert win.transactions_page.model.rowCount() == 1
+    assert win.transactions_page.expense_card.value.text() == "¥1,100"
+    assert win.transactions_page.evidence_card.value.text() == "0 / 1 件"
+    assert "未添付が 1 件" in win.transactions_page.evidence_card.hint.text()
 
 
 def test_main_window_shows_multi_line(qtbot, ledger):
@@ -173,10 +173,10 @@ def test_main_window_shows_multi_line(qtbot, ledger):
     win = MainWindow(ledger)
     qtbot.addWidget(win)
     win.year_combo.setCurrentIndex(win.year_combo.findData(2026))
-    assert win.proxy.index(0, 2).data() == "消耗品費 ほか1科目"
-    assert win.proxy.index(0, 3).data().startswith("［2品目］")
-    win.search.setText("送料")
-    assert win.proxy.rowCount() == 1
+    assert win.transactions_page.proxy.index(0, 2).data() == "消耗品費 ほか1科目"
+    assert win.transactions_page.proxy.index(0, 3).data().startswith("［2品目］")
+    win.transactions_page.search.setText("送料")
+    assert win.transactions_page.proxy.rowCount() == 1
 
 
 def test_search_and_kind_filter(qtbot, ledger):
@@ -189,20 +189,20 @@ def test_search_and_kind_filter(qtbot, ledger):
     win = MainWindow(ledger)
     qtbot.addWidget(win)
     win.year_combo.setCurrentIndex(win.year_combo.findData(2026))
-    assert win.proxy.rowCount() == 2
-    win.search.setText("携帯")
-    assert win.proxy.rowCount() == 1
-    assert win.proxy.index(0, 2).data() == "通信費"
-    win.search.setText("")
-    win.kind_segment.set_value(Kind.INCOME)
-    assert win.proxy.rowCount() == 0
-    assert win.stack.currentWidget() is win.no_match
+    assert win.transactions_page.proxy.rowCount() == 2
+    win.transactions_page.search.setText("携帯")
+    assert win.transactions_page.proxy.rowCount() == 1
+    assert win.transactions_page.proxy.index(0, 2).data() == "通信費"
+    win.transactions_page.search.setText("")
+    win.transactions_page.kind_segment.set_value(Kind.INCOME)
+    assert win.transactions_page.proxy.rowCount() == 0
+    assert win.transactions_page.stack.currentWidget() is win.transactions_page.no_match
 
 
 def test_empty_state(qtbot, ledger):
     win = MainWindow(ledger)
     qtbot.addWidget(win)
-    assert win.stack.currentWidget() is win.empty
+    assert win.transactions_page.stack.currentWidget() is win.transactions_page.empty
 
 
 def test_theme_applies(qtbot):

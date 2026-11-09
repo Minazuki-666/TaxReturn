@@ -253,6 +253,13 @@ def field_line(f: tax_return.Field) -> FormLine:
 
 
 class ReturnPage(QWidget):
+    add_label: str | None = None
+    exportable = True
+
+    @staticmethod
+    def subtitle(year: int) -> str:
+        return f"{year}年分 確定申告書（第一表・第二表）に記入する値"
+
     def __init__(self, ledger: Ledger, parent: QWidget | None = None):
         super().__init__(parent)
         self.ledger = ledger

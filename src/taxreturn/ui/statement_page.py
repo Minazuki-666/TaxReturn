@@ -14,6 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from taxreturn.core import statement
+from taxreturn.core.accounts import IncomeType
 from taxreturn.core.export import to_html, write_csv
 from taxreturn.core.ledger import Ledger, LedgerError, YearSettings
 from taxreturn.ui.forms import (
@@ -45,6 +46,15 @@ def _section(title: str, lines: list[statement.Line]) -> Card:
 
 
 class StatementPage(QWidget):
+    add_label: str | None = None
+    exportable = True
+
+    def subtitle(self, year: int) -> str:
+        it = self.ledger.year_settings(year).income_type
+        note = "" if it is IncomeType.BUSINESS else (
+            f" ・ {it.label}の年分は通常不要（業務の前々年収入が1,000万円超なら添付）")
+        return f"{year}年分 収支内訳書（一般用）に記入する値{note}"
+
     def __init__(self, ledger: Ledger, parent: QWidget | None = None):
         super().__init__(parent)
         self.ledger = ledger
