@@ -442,7 +442,7 @@ class ReturnPage(QWidget):
         self.warnings_card.setVisible(bool(r.warnings))
 
         self._clear(self.result_box)
-        # 第一表（左）と扶養の判定・所得の計算（右）
+        # 第一表（左）と所得の計算（右）
         cols = QHBoxLayout()
         cols.setSpacing(16)
         left = QVBoxLayout()
@@ -456,7 +456,6 @@ class ReturnPage(QWidget):
         left.addStretch(1)
         right = QVBoxLayout()
         right.setSpacing(16)
-        right.addWidget(self._checks_card())
         right.addWidget(self._calc_card())
         right.addStretch(1)
         cols.addLayout(left, 1)
@@ -484,27 +483,6 @@ class ReturnPage(QWidget):
         hint = label(text, "cardHint")
         hint.setWordWrap(True)
         self.result_box.addWidget(hint)
-
-    def _checks_card(self) -> Card:
-        r = self.result
-        card, cl = _card(f"扶養などの判定（目安） ・ 合計所得金額 {yen(r.total_income)}")
-        for c in r.checks:
-            # 折り返す説明文は枠（QFrame）に入れると高さが足りなくなるため、カードのレイアウトに直接積む
-            head = QHBoxLayout()
-            head.setContentsMargins(12, 8, 14, 0)
-            head.addWidget(label(c.title), 1)
-            chip = label("対象" if c.ok else "対象外", "statusChip")
-            chip.setProperty("tone", "ok" if c.ok else "off")
-            repolish(chip)
-            head.addWidget(chip)
-            cl.addLayout(head)
-            detail = label(c.detail, "cardHint")
-            detail.setContentsMargins(12, 0, 14, 6)
-            cl.addWidget(detail)
-        note = label("年齢・学生かどうかなどの要件もあります。親の勤務先や税務署で確認してください。", "cardHint")
-        note.setContentsMargins(12, 6, 12, 0)
-        cl.addWidget(note)
-        return card
 
     def _calc_card(self) -> Card:
         r = self.result
