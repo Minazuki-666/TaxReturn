@@ -201,3 +201,98 @@ def test_to_draft_discount_larger_than_previous_item(ledger):
     ]), ledger.accounts())
     assert [i.amount for i in d.items] == [7427]  # 値引きで 0円になった品目は消える
     assert all(i.amount > 0 for i in d.items) and sum(i.amount for i in d.items) == 7427
+
+
+# ------------------------------------------------------------------ 他社の API（OpenAI 互換）
+class FakeTransport:
+    def __init__(self, status=200, payload=None, error=None):
+        self.calls = []
+        self.status, self.payload, self.error = status, payload, error
+
+    def __call__(self, url, headers, body):
+        self.calls.append((url, headers, body))
+        if self.error:
+            raise self.error
+        return self.status, self.payload
+
+
+def chat_payload(content, finish="stop", refusal=None):
+    return {"choices": [{"finish_reason": finish,
+                         "message": {"role": "assistant", "content": content, "refusal": refusal}}],
+            "usage": {"prompt_tokens": 1200, "completion_tokens": 150}}
+
+
+def test_openai_reader_request_and_result(ledger, receipt):
+    t = FakeTransport(payload=chat_payload(json.dumps(amazon_json(), ensure_ascii=False)))
+    reader = rr.make_reader("openai", "sk-x", transport=t)
+    d = reader.read(receipt, ledger.accounts())
+    assert d.total == 8427 and len(d.items) == 2
+    url, headers, body = t.calls[0]
+    assert url == "https://api.openai.com/v1/chat/completions"
+    assert headers["Authorization"] == "Bearer sk-x"
+    assert body["model"] == "gpt-6-astra"
+    fmt = body["response_format"]
+    assert fmt["type"] == "json_schema" and fmt["json_schema"]["strict"] is True
+    user = body["messages"][1]["content"]
+    assert user[0]["type"] == "image_url" and user[0]["image_url"]["url"].startswith("data:image/png;base64,")
+    assert "科目一覧" in user[1]["text"] and body["messages"][0]["role"] == "system"
+    assert (reader.last_usage.input_tokens, reader.last_usage.output_tokens) == (1200, 150)
+
+
+def test_gemini_and_custom_urls(ledger, receipt):
+    t = FakeTransport(payload=chat_payload("```json\n" + json.dumps(amazon_json()) + "\n```"))
+    rr.make_reader("gemini", "AIza", transport=t).read(receipt, ledger.accounts())
+    assert t.calls[0][0] == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    assert t.calls[0][2]["model"] == "gemini-3.8-flash"
+    rr.make_reader("custom", None, "qwen-vl", "http://localhost:11434/v1/", transport=t).read(
+        receipt, ledger.accounts())
+    assert t.calls[1][0] == "http://localhost:11434/v1/chat/completions"
+    assert "Authorization" not in t.calls[1][1]
+    with pytest.raises(rr.ReadError, match="URL"):
+        rr.make_reader("custom", None, "qwen-vl", "")
+
+
+def test_pdf_becomes_page_images(qtbot, tmp_path, ledger):
+    from PySide6.QtGui import QPageSize, QPainter, QPdfWriter
+
+    pdf = tmp_path / "r.pdf"
+    w = QPdfWriter(str(pdf))
+    w.setPageSize(QPageSize(QPageSize.A6))
+    p = QPainter(w)
+    p.drawText(100, 100, "領収書")
+    w.newPage()
+    p.drawText(100, 100, "2枚目")
+    p.end()
+    urls = rr.image_urls(pdf)
+    assert len(urls) == 2 and all(u.startswith("data:image/jpeg;base64,") for u in urls)
+
+
+@pytest.mark.parametrize("transport, msg", [
+    (FakeTransport(401, {"error": {"message": "bad key"}}), "API キー"),
+    (FakeTransport(404, {}), "見つかりません"),
+    (FakeTransport(429, {}), "上限"),
+    (FakeTransport(400, {"error": {"message": "image input not supported"}}), "image input not supported"),
+    (FakeTransport(500, {}), "500"),
+    (FakeTransport(error=__import__("urllib").error.URLError("down")), "接続"),
+    (FakeTransport(payload=chat_payload(None, refusal="no")), "読み取れません"),
+    (FakeTransport(payload=chat_payload("{", finish="length")), "長すぎ"),
+    (FakeTransport(payload=chat_payload("not json")), "解釈できません"),
+    (FakeTransport(payload={"choices": []}), "解釈できません"),
+])
+def test_openai_reader_errors(ledger, receipt, transport, msg):
+    with pytest.raises(rr.ReadError, match=msg):
+        rr.make_reader("openai", "k", transport=transport).read(receipt, ledger.accounts())
+
+
+def test_provider_config(tmp_path, monkeypatch):
+    for env in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.delenv(env, raising=False)
+    rr.save_provider(tmp_path, "gemini", api_key="AIza-1", model="gemini-3.8-flash")
+    assert rr.provider_id(tmp_path) == "gemini"
+    assert rr.provider_settings(tmp_path, "gemini") == {"api_key": "AIza-1"}  # 既定モデルは保存しない
+    reader = rr.default_reader(tmp_path)
+    assert isinstance(reader, rr.OpenAICompatibleReader) and reader.model == "gemini-3.8-flash"
+    monkeypatch.setenv("GEMINI_API_KEY", "AIza-env")
+    assert rr.api_key(tmp_path) == "AIza-env"
+    rr.save_provider(tmp_path, "custom", model="m")  # URL がないと使えない
+    assert rr.default_reader(tmp_path) is None
