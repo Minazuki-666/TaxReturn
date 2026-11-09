@@ -1,0 +1,9 @@
+{
+  "kind": "income",
+  "date": "2026-04-24",
+  "counterparty": "北海道大学",
+  "total": 200000,
+  "accounts": {
+    "stipend": 200000
+  }
+}

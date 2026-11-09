@@ -1,0 +1,9 @@
+{
+  "kind": "expense",
+  "date": "2026-06-10",
+  "counterparty": "北大通り書房",
+  "total": 8140,
+  "accounts": {
+    "books": 8140
+  }
+}

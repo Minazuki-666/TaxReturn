@@ -206,7 +206,8 @@ class Sidebar(QFrame):
         self.group.idClicked.connect(window.set_page)
         lay.addStretch(1)
 
-        for text, slot in (("科目を追加", window.add_account), ("データフォルダを開く", window.open_data_dir)):
+        for text, slot in (("科目を追加", window.add_account), ("設定", window.open_settings),
+                           ("データフォルダを開く", window.open_data_dir)):
             b = button(text)
             b.setObjectName("navButton")
             b.clicked.connect(slot)
@@ -551,6 +552,11 @@ class MainWindow(QMainWindow):
         if tx is None or tx.evidence is None:
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.ledger.evidence_path(tx.evidence))))
+
+    def open_settings(self) -> None:
+        from taxreturn.ui.settings_dialog import SettingsDialog
+
+        SettingsDialog(self.ledger.data_dir, self).exec()
 
     def open_data_dir(self) -> None:
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.ledger.data_dir)))

@@ -1,0 +1,9 @@
+{
+  "kind": "expense",
+  "date": "2026-04-30",
+  "counterparty": "北海道大学",
+  "total": 267900,
+  "accounts": {
+    "tuition": 267900
+  }
+}

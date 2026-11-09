@@ -1,0 +1,9 @@
+{
+  "kind": "expense",
+  "date": "2026-08-01",
+  "counterparty": "ドラッグ＆ホーム",
+  "total": 3476,
+  "accounts": {
+    "supplies": 3476
+  }
+}

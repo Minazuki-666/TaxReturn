@@ -1,0 +1,14 @@
+{
+  "kind": "expense",
+  "date": "2026-05-20",
+  "counterparty": "郵便局",
+  "total": 598,
+  "accounts": {
+    "communication": 598
+  },
+  "alt": {
+    "communication": [
+      "shipping"
+    ]
+  }
+}
