@@ -6,7 +6,7 @@ from PySide6.QtWidgets import QDialog, QMessageBox
 from taxreturn.core.accounts import IncomeType, Kind
 from taxreturn.core.ledger import Ledger, SalarySlip, TransactionDraft
 from taxreturn.ui.main_window import MainWindow
-from taxreturn.ui.return_page import SalarySlipDialog
+from taxreturn.ui.salary_slip_dialog import SalarySlipDialog
 from taxreturn.ui.transaction_dialog import TransactionDialog
 
 Y = 2026
@@ -123,4 +123,4 @@ def test_old_business_account_kept_when_editing(qtbot, ledger):
     tx_id = ledger.add_transaction(TransactionDraft.single(date(Y, 6, 1), Kind.EXPENSE, purchases, 1000))
     dlg = TransactionDialog(ledger, ledger.transaction(tx_id))
     qtbot.addWidget(dlg)
-    assert dlg.rows[0].account_combo.currentText() == "仕入金額"
+    assert dlg.lines.rows[0].account_combo.currentText() == "仕入金額"

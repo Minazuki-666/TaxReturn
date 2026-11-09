@@ -56,12 +56,12 @@ def test_asset_dialog_class_hint(qtbot, ledger):
 def test_transaction_dialog_asset_hint(qtbot, ledger):
     dlg = TransactionDialog(ledger)
     qtbot.addWidget(dlg)
-    row = dlg.rows[0]
+    row = dlg.lines.rows[0]
     row.account_combo.setCurrentIndex(row.account_combo.findText("固定資産の購入"))
     dlg.total_spin.setValue(50_000)
-    assert "10万円未満" in dlg.asset_hint.text()
+    assert "10万円未満" in dlg.lines.asset_hint.text()
     dlg.total_spin.setValue(250_000)
-    assert "固定資産台帳" in dlg.asset_hint.text()
+    assert "固定資産台帳" in dlg.lines.asset_hint.text()
 
 
 def test_pages_and_breakdown(qtbot, ledger):
