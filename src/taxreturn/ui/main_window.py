@@ -227,7 +227,7 @@ class MainWindow(QMainWindow):
 
         # ---- ヘッダー
         self.title = label("取引", "pageTitle")
-        self.subtitle = label("", "pageSubtitle")
+        self.subtitle = label("", "pageSubtitle", wrap=True)
         heading = QVBoxLayout()
         heading.setSpacing(2)
         heading.addWidget(self.title)
