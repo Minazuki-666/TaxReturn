@@ -1,0 +1,462 @@
+"""メイン画面：サイドバー + 年分ごとの取引一覧。"""
+
+from __future__ import annotations
+
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyModel, Qt, QUrl
+from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
+from PySide6.QtWidgets import (
+    QAbstractItemView,
+    QComboBox,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QInputDialog,
+    QLineEdit,
+    QMainWindow,
+    QMenu,
+    QMessageBox,
+    QStackedWidget,
+    QTableView,
+    QVBoxLayout,
+    QWidget,
+)
+
+from taxreturn.core.accounts import Category, Kind
+from taxreturn.core.ledger import Ledger, LedgerError, Transaction
+from taxreturn.ui.transaction_dialog import TransactionDialog
+from taxreturn.ui.widgets import Card, PillDelegate, Segment, StatCard, button, label
+
+COLUMNS = ("取引日", "分類", "科目", "摘要", "取引先", "金額", "計上額", "証憑")
+COL_KIND, COL_EVIDENCE = 1, 7
+_RIGHT = {5, 6}
+SORT_ROLE = Qt.UserRole + 1
+
+
+class TransactionTableModel(QAbstractTableModel):
+    def __init__(self):
+        super().__init__()
+        self.rows: list[Transaction] = []
+
+    def set_rows(self, rows: list[Transaction]) -> None:
+        self.beginResetModel()
+        self.rows = rows
+        self.endResetModel()
+
+    def rowCount(self, parent=QModelIndex()):  # noqa: N802
+        return 0 if parent.isValid() else len(self.rows)
+
+    def columnCount(self, parent=QModelIndex()):  # noqa: N802
+        return 0 if parent.isValid() else len(COLUMNS)
+
+    def headerData(self, section, orientation, role=Qt.DisplayRole):  # noqa: N802
+        if orientation != Qt.Horizontal:
+            return None
+        if role == Qt.DisplayRole:
+            return COLUMNS[section]
+        if role == Qt.TextAlignmentRole:
+            return int((Qt.AlignRight if section in _RIGHT else Qt.AlignLeft) | Qt.AlignVCenter)
+        return None
+
+    def data(self, index, role=Qt.DisplayRole):
+        if not index.isValid():
+            return None
+        tx = self.rows[index.row()]
+        col = index.column()
+        if role == Qt.DisplayRole:
+            n = len(tx.lines)
+            return (
+                tx.tx_date.strftime("%Y/%m/%d"),
+                tx.kind.label,
+                tx.account_label,
+                (f"［{n}品目］" if n > 1 else "") + tx.description,
+                tx.counterparty,
+                f"¥{tx.total:,}",
+                f"¥{tx.booked_amount:,}" + ("  (按分)" if tx.booked_amount != tx.total else ""),
+                tx.evidence.original_name if tx.evidence else "未添付",
+            )[col]
+        if role == SORT_ROLE:
+            return (
+                (tx.tx_date.isoformat(), tx.id),
+                tx.kind.value,
+                tx.account_label,
+                tx.description,
+                tx.counterparty,
+                tx.total,
+                tx.booked_amount,
+                tx.evidence.original_name if tx.evidence else "",
+            )[col]
+        if role == PillDelegate.TONE_ROLE:
+            if col == COL_KIND:
+                return tx.kind.value
+            if col == COL_EVIDENCE:
+                return "ok" if tx.evidence else "warn"
+        if role == Qt.TextAlignmentRole:
+            return int((Qt.AlignRight if col in _RIGHT else Qt.AlignLeft) | Qt.AlignVCenter)
+        if role == Qt.ToolTipRole:
+            if col == 4:
+                return tx.counterparty or None
+            if col in (2, 3, 6) and (len(tx.lines) > 1 or tx.booked_amount != tx.total):
+                return lines_tooltip(tx)
+            if col == 3:
+                return tx.description or None
+        if role == Qt.UserRole:
+            return tx
+        return None
+
+
+def lines_tooltip(tx: Transaction) -> str:
+    """明細の内訳をツールチップ用の文字列にする。"""
+    rows = []
+    for ln in tx.lines:
+        ratio = f"（事業 {ln.business_ratio}% → ¥{ln.booked_amount:,}）" if ln.business_ratio != 100 else ""
+        rows.append(f"・{ln.account.name}　{ln.description or '—'}　¥{ln.amount:,}{ratio}")
+    return "\n".join(["明細", *rows])
+
+
+class TransactionFilter(QSortFilterProxyModel):
+    """検索語と取引分類で絞り込む。"""
+
+    def __init__(self):
+        super().__init__()
+        self.text = ""
+        self.kind: Kind | None = None
+        self.setSortRole(SORT_ROLE)
+
+    def set_filter(self, text: str | None = None, kind: object = ...) -> None:
+        # Qt 6.9 以降は begin/endFilterChange、それより前は invalidateFilter を使う
+        begin = getattr(self, "beginFilterChange", None)
+        if begin is not None:
+            begin()
+        if text is not None:
+            self.text = text.strip().lower()
+        if kind is not ...:
+            self.kind = kind
+        if begin is not None:
+            self.endFilterChange()
+        else:
+            self.invalidateFilter()
+
+    def filterAcceptsRow(self, row, parent):  # noqa: N802
+        tx: Transaction = self.sourceModel().rows[row]
+        if self.kind is not None and tx.kind is not self.kind:
+            return False
+        if not self.text:
+            return True
+        hay = " ".join(
+            (*(ln.account.name for ln in tx.lines), tx.description, tx.counterparty, tx.memo,
+             str(tx.total))
+        ).lower()
+        return all(word in hay for word in self.text.split())
+
+    def lessThan(self, left, right):  # noqa: N802
+        return left.data(SORT_ROLE) < right.data(SORT_ROLE)
+
+
+class Sidebar(QFrame):
+    def __init__(self, window: "MainWindow"):
+        super().__init__()
+        self.setObjectName("sidebar")
+        self.setFixedWidth(208)
+        lay = QVBoxLayout(self)
+        lay.setContentsMargins(12, 20, 12, 16)
+        lay.setSpacing(2)
+        lay.addWidget(label("TaxReturn", "brand"))
+        lay.addWidget(label("白色申告", "brandSub"))
+
+        def nav(text: str, *, active: bool = False, soon: str = "") -> None:
+            b = button(text)
+            b.setObjectName("navButton")
+            b.setCheckable(True)
+            b.setChecked(active)
+            if soon:
+                b.setEnabled(False)
+                b.setToolTip(soon)
+            lay.addWidget(b)
+
+        lay.addWidget(label("帳簿", "navSection"))
+        nav("取引", active=True)
+        nav("固定資産", soon="ステップ2で追加予定")
+        lay.addWidget(label("集計・申告", "navSection"))
+        nav("経費の内訳", soon="ステップ2で追加予定")
+        nav("収支内訳書", soon="ステップ3で追加予定")
+        lay.addStretch(1)
+
+        for text, slot in (("科目を追加", window.add_account), ("データフォルダを開く", window.open_data_dir)):
+            b = button(text)
+            b.setObjectName("navButton")
+            b.clicked.connect(slot)
+            lay.addWidget(b)
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, ledger: Ledger):
+        super().__init__()
+        self.ledger = ledger
+        self.setWindowTitle("TaxReturn — 白色申告")
+        self.resize(1320, 780)
+        self.setMinimumSize(980, 600)
+
+        # ---- ヘッダー
+        self.title = label("取引", "pageTitle")
+        self.subtitle = label("", "pageSubtitle")
+        heading = QVBoxLayout()
+        heading.setSpacing(2)
+        heading.addWidget(self.title)
+        heading.addWidget(self.subtitle)
+        self.year_combo = QComboBox()
+        self.year_combo.setMinimumWidth(120)
+        self.add_button = button("＋  取引を追加", "primary", tooltip="Ctrl+N")
+        self.add_button.clicked.connect(self.add_transaction)
+        header = QHBoxLayout()
+        header.addLayout(heading, 1)
+        header.addWidget(self.year_combo)
+        header.addSpacing(8)
+        header.addWidget(self.add_button)
+
+        # ---- サマリーカード
+        self.income_card = StatCard("収入合計", "income")
+        self.expense_card = StatCard("支出合計", "expense", "事業割合を反映した計上額")
+        self.net_card = StatCard("差引金額", None, "減価償却前の目安")
+        self.evidence_card = StatCard("証憑の添付", None)
+        cards = QHBoxLayout()
+        cards.setSpacing(14)
+        for c in (self.income_card, self.expense_card, self.net_card, self.evidence_card):
+            cards.addWidget(c, 1)
+
+        # ---- 一覧カード
+        self.search = QLineEdit(placeholderText="🔍  科目・摘要・取引先・金額で検索")
+        self.search.setObjectName("search")
+        self.search.setClearButtonEnabled(True)
+        self.kind_segment = Segment([("すべて", None), ("収入", Kind.INCOME), ("支出", Kind.EXPENSE)])
+        self.edit_button = button("編集")
+        self.edit_button.clicked.connect(self.edit_selected)
+        self.evidence_button = button("証憑を開く")
+        self.evidence_button.clicked.connect(self.open_selected_evidence)
+        self.delete_button = button("削除", "danger")
+        self.delete_button.clicked.connect(self.delete_selected)
+        tools = QHBoxLayout()
+        tools.setContentsMargins(16, 14, 16, 10)
+        tools.addWidget(self.search)
+        tools.addSpacing(8)
+        tools.addWidget(self.kind_segment)
+        tools.addStretch(1)
+        for b in (self.edit_button, self.evidence_button, self.delete_button):
+            tools.addWidget(b)
+
+        self.model = TransactionTableModel()
+        self.proxy = TransactionFilter()
+        self.proxy.setSourceModel(self.model)
+        self.table = QTableView()
+        self.table.setModel(self.proxy)
+        self.table.setSortingEnabled(True)
+        self.table.sortByColumn(0, Qt.AscendingOrder)
+        self.table.setSelectionBehavior(QAbstractItemView.SelectRows)
+        self.table.setSelectionMode(QAbstractItemView.SingleSelection)
+        self.table.setEditTriggers(QAbstractItemView.NoEditTriggers)
+        self.table.setShowGrid(False)
+        self.table.setWordWrap(False)
+        self.table.setFrameShape(QFrame.NoFrame)
+        self.table.verticalHeader().setVisible(False)
+        self.table.verticalHeader().setDefaultSectionSize(44)
+        self.table.setContextMenuPolicy(Qt.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self._context_menu)
+        pill = PillDelegate(self.table)
+        self.table.setItemDelegateForColumn(COL_KIND, pill)
+        self.table.setItemDelegateForColumn(COL_EVIDENCE, pill)
+        hh = self.table.horizontalHeader()
+        hh.setHighlightSections(False)
+        hh.setSectionResizeMode(QHeaderView.Interactive)
+        for col, width in enumerate((100, 70, 140, 200, 150, 100, 130, 150)):
+            hh.resizeSection(col, width)
+        hh.setSectionResizeMode(3, QHeaderView.Stretch)
+        self.table.doubleClicked.connect(lambda _: self.edit_selected())
+        self.table.selectionModel().selectionChanged.connect(lambda *_: self._update_actions())
+
+        self.empty = QWidget()
+        empty_lay = QVBoxLayout(self.empty)
+        empty_lay.addStretch(1)
+        for w in (label("🧾"), label("まだ取引がありません", "sectionTitle"),
+                  label("右上の「＋ 取引を追加」から、最初の取引を登録しましょう。", "muted")):
+            w.setAlignment(Qt.AlignCenter)
+            empty_lay.addWidget(w)
+        empty_lay.itemAt(1).widget().setStyleSheet("font-size: 36px;")
+        empty_lay.addStretch(1)
+        self.no_match = label("条件に合う取引がありません", "muted")
+        self.no_match.setAlignment(Qt.AlignCenter)
+
+        self.stack = QStackedWidget()
+        for w in (self.table, self.empty, self.no_match):
+            self.stack.addWidget(w)
+
+        list_card = Card()
+        list_lay = QVBoxLayout(list_card)
+        list_lay.setContentsMargins(0, 0, 0, 6)
+        list_lay.setSpacing(0)
+        list_lay.addLayout(tools)
+        list_lay.addWidget(self.stack, 1)
+
+        # ---- ページ全体
+        page = QWidget()
+        page.setObjectName("page")
+        page_lay = QVBoxLayout(page)
+        page_lay.setContentsMargins(28, 24, 28, 24)
+        page_lay.setSpacing(18)
+        page_lay.addLayout(header)
+        page_lay.addLayout(cards)
+        page_lay.addWidget(list_card, 1)
+
+        root = QWidget()
+        root_lay = QHBoxLayout(root)
+        root_lay.setContentsMargins(0, 0, 0, 0)
+        root_lay.setSpacing(0)
+        root_lay.addWidget(Sidebar(self))
+        root_lay.addWidget(page, 1)
+        self.setCentralWidget(root)
+
+        self._build_shortcuts()
+        self._reload_years()
+        self.year_combo.currentIndexChanged.connect(lambda _: self.refresh())
+        self.search.textChanged.connect(lambda s: self._apply_filter(text=s))
+        self.kind_segment.changed.connect(lambda k: self._apply_filter(kind=k))
+        self.refresh()
+
+    # ---------------------------------------------------------------- actions
+    def _build_shortcuts(self) -> None:
+        for seq, slot in (
+            (QKeySequence.New, self.add_transaction),
+            (QKeySequence.Delete, self.delete_selected),
+            (QKeySequence.Find, self.search.setFocus),
+            (QKeySequence(Qt.Key_Return), self.edit_selected),
+        ):
+            a = QAction(self, shortcut=seq)
+            a.triggered.connect(slot)
+            self.addAction(a)
+
+    def _update_actions(self) -> None:
+        tx = self.selected()
+        self.edit_button.setEnabled(tx is not None)
+        self.delete_button.setEnabled(tx is not None)
+        self.evidence_button.setEnabled(tx is not None and tx.evidence is not None)
+
+    def _context_menu(self, pos) -> None:
+        tx = self.selected()
+        if tx is None:
+            return
+        menu = QMenu(self)
+        menu.addAction("編集", self.edit_selected)
+        ev = menu.addAction("証憑を開く", self.open_selected_evidence)
+        ev.setEnabled(tx.evidence is not None)
+        menu.addSeparator()
+        menu.addAction("削除", self.delete_selected)
+        menu.exec(self.table.viewport().mapToGlobal(pos))
+
+    # ------------------------------------------------------------------ data
+    def current_year(self) -> int:
+        return self.year_combo.currentData()
+
+    def _reload_years(self, select: int | None = None) -> None:
+        select = select or (self.year_combo.currentData() if self.year_combo.count() else None)
+        self.year_combo.blockSignals(True)
+        self.year_combo.clear()
+        for y in self.ledger.years():
+            self.year_combo.addItem(f"{y}年分", y)
+        idx = self.year_combo.findData(select) if select else 0
+        self.year_combo.setCurrentIndex(max(idx, 0))
+        self.year_combo.blockSignals(False)
+
+    def refresh(self, select_id: int | None = None) -> None:
+        year = self.current_year()
+        self.model.set_rows(self.ledger.transactions(year))
+        t = self.ledger.totals(year)
+        self.subtitle.setText(f"{year}年分の帳簿 ・ {t['count']} 件")
+        self.income_card.set(f"¥{t['income']:,}")
+        self.expense_card.set(f"¥{t['expense']:,}")
+        net = t["income"] - t["expense"]
+        self.net_card.set(f"¥{net:,}", tone="income" if net >= 0 else "expense")
+        attached = t["count"] - t["missing_evidence"]
+        if t["missing_evidence"]:
+            self.evidence_card.set(
+                f"{attached} / {t['count']} 件", f"未添付が {t['missing_evidence']} 件あります", "warn"
+            )
+        else:
+            self.evidence_card.set(f"{attached} / {t['count']} 件", "すべて添付済み", "income")
+        self._update_stack()
+        if select_id is not None:
+            for row in range(self.proxy.rowCount()):
+                if self.proxy.index(row, 0).data(Qt.UserRole).id == select_id:
+                    self.table.selectRow(row)
+                    break
+        self._update_actions()
+
+    def _apply_filter(self, text: str | None = None, kind: object = ...) -> None:
+        self.proxy.set_filter(text, kind)
+        self._update_stack()
+        self._update_actions()
+
+    def _update_stack(self) -> None:
+        if self.model.rowCount() == 0:
+            self.stack.setCurrentWidget(self.empty)
+        elif self.proxy.rowCount() == 0:
+            self.stack.setCurrentWidget(self.no_match)
+        else:
+            self.stack.setCurrentWidget(self.table)
+
+    def selected(self) -> Transaction | None:
+        rows = self.table.selectionModel().selectedRows()
+        return rows[0].data(Qt.UserRole) if rows else None
+
+    # --------------------------------------------------------------- handlers
+    def add_transaction(self) -> None:
+        dlg = TransactionDialog(self.ledger, parent=self, default_year=self.current_year())
+        if dlg.exec():
+            self._after_save(dlg.saved_id)
+
+    def edit_selected(self) -> None:
+        tx = self.selected()
+        if tx is None:
+            return
+        dlg = TransactionDialog(self.ledger, tx, parent=self)
+        if dlg.exec():
+            self._after_save(dlg.saved_id)
+
+    def _after_save(self, tx_id: int | None) -> None:
+        if tx_id is None:
+            return
+        year = self.ledger.transaction(tx_id).tx_date.year
+        self._reload_years(select=year)
+        self.refresh(select_id=tx_id)
+
+    def delete_selected(self) -> None:
+        tx = self.selected()
+        if tx is None:
+            return
+        msg = f"{tx.tx_date:%Y/%m/%d}  {tx.counterparty or tx.account_label}  ¥{tx.total:,} を削除しますか？"
+        if tx.evidence:
+            msg += "\n\n紐づいた証憑ファイルは削除せず、データフォルダの evidence/_removed に移します。"
+        if QMessageBox.question(self, "取引の削除", msg) != QMessageBox.Yes:
+            return
+        self.ledger.delete_transaction(tx.id)
+        self.refresh()
+
+    def open_selected_evidence(self) -> None:
+        tx = self.selected()
+        if tx is None or tx.evidence is None:
+            return
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.ledger.evidence_path(tx.evidence))))
+
+    def open_data_dir(self) -> None:
+        QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.ledger.data_dir)))
+
+    def add_account(self) -> None:
+        name, ok = QInputDialog.getText(
+            self, "経費の科目を追加", "科目名（収支内訳書の空欄に記入する科目）"
+        )
+        if not ok:
+            return
+        try:
+            a = self.ledger.add_account(name, Category.EXPENSE)
+        except LedgerError as e:
+            QMessageBox.warning(self, "追加できません", str(e))
+            return
+        QMessageBox.information(self, "科目を追加しました", f"「{a.name}」を経費の科目に追加しました。")
+
