@@ -553,6 +553,13 @@ class MainWindow(QMainWindow):
             return
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.ledger.evidence_path(tx.evidence))))
 
+    def show_first_run(self) -> None:
+        """初回起動時に、読み取りに使う AI と API キーの登録を案内する。"""
+        from taxreturn.ui.settings_dialog import SettingsDialog, needs_first_run
+
+        if needs_first_run(self.ledger.data_dir):
+            SettingsDialog(self.ledger.data_dir, self, ledger=self.ledger, first_run=True).exec()
+
     def open_settings(self) -> None:
         from taxreturn.ui.settings_dialog import SettingsDialog
 

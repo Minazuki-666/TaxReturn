@@ -129,3 +129,55 @@ def test_backup_contains_db_and_evidence_but_not_keys(qtbot, ledger, tmp_path):
 def test_backup_refuses_inside_data_dir(ledger):
     with pytest.raises(ValueError, match="外に"):
         backup.create_backup(ledger, ledger.data_dir / "b.zip")
+
+
+def test_first_run_asks_for_own_key(qtbot, ledger):
+    from taxreturn.ui.settings_dialog import needs_first_run
+
+    assert needs_first_run(ledger.data_dir)
+    dlg = SettingsDialog(ledger.data_dir, ledger=ledger, first_run=True)
+    qtbot.addWidget(dlg)
+    assert dlg.windowTitle() == "はじめに" and not dlg.more.isVisibleTo(dlg)
+    dlg.key_edit.setText("sk-ant-mine")
+    dlg._save()
+    assert rr.api_key(ledger.data_dir) == "sk-ant-mine"
+    assert rr.provider_settings(ledger.data_dir, "anthropic") == {"api_key": "sk-ant-mine"}
+    assert not needs_first_run(ledger.data_dir)
+
+
+def test_first_run_skip_is_remembered(qtbot, ledger):
+    from taxreturn.ui.settings_dialog import needs_first_run
+
+    dlg = SettingsDialog(ledger.data_dir, ledger=ledger, first_run=True)
+    qtbot.addWidget(dlg)
+    dlg.reject()  # あとで設定する
+    assert rr.api_key(ledger.data_dir) is None
+    assert not needs_first_run(ledger.data_dir)
+    # 通常の設定画面ではキャンセルしても何も保存しない
+    rr.save_config(ledger.data_dir, setup_done=None)
+    dlg2 = dialog(qtbot, ledger)
+    assert dlg2.more.isVisibleTo(dlg2)
+    dlg2.reject()
+    assert needs_first_run(ledger.data_dir)
+
+
+def test_first_run_not_shown_with_env_key(ledger, monkeypatch):
+    from taxreturn.ui.settings_dialog import needs_first_run
+
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-env")
+    assert not needs_first_run(ledger.data_dir)
+
+
+def test_main_window_shows_first_run(qtbot, ledger, monkeypatch):
+    from taxreturn.ui import settings_dialog
+    from taxreturn.ui.main_window import MainWindow
+
+    shown = []
+    monkeypatch.setattr(settings_dialog.SettingsDialog, "exec", lambda self: shown.append(self.first_run))
+    w = MainWindow(ledger)
+    qtbot.addWidget(w)
+    w.show_first_run()
+    assert shown == [True]
+    rr.save_config(ledger.data_dir, setup_done=True)
+    w.show_first_run()
+    assert shown == [True]

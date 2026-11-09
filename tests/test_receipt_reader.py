@@ -134,7 +134,7 @@ def test_claude_reader_request_and_result(ledger, receipt):
     d = reader.read(receipt, ledger.accounts())
     assert d.total == 8427 and len(d.items) == 2
     kw = client.calls[0]
-    assert kw["model"] == "claude-opus-5-5"
+    assert kw["model"] == "claude-sonnet-5-5"
     assert kw["output_config"]["format"]["type"] == "json_schema"
     enum = kw["output_config"]["format"]["schema"]["properties"]["items"]["items"]["properties"]["account"]["enum"]
     assert "研究奨励費" in enum and "減価償却費" not in enum
