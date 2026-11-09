@@ -1,0 +1,131 @@
+"""設定画面のうち読み取り以外の項目（自動読み取り・テーマ・保存先・バックアップ）。"""
+
+import sqlite3
+import zipfile
+from datetime import date
+
+import pytest
+from PySide6.QtCore import QSettings
+
+from taxreturn.core import backup
+from taxreturn.core import receipt_reader as rr
+from taxreturn.core.ledger import Ledger
+from taxreturn.ui import app_settings, theme
+from taxreturn.ui.settings_dialog import SettingsDialog
+from taxreturn.ui.transaction_dialog import TransactionDialog
+
+
+@pytest.fixture
+def ledger(tmp_path):
+    lg = Ledger(tmp_path / "data")
+    yield lg
+    lg.close()
+
+
+@pytest.fixture(autouse=True)
+def isolated_qsettings(tmp_path, monkeypatch):
+    ini = str(tmp_path / "app.ini")
+    monkeypatch.setattr(app_settings, "_qsettings", lambda: QSettings(ini, QSettings.IniFormat))
+    for env in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.delenv(env, raising=False)
+
+
+def dialog(qtbot, ledger):
+    dlg = SettingsDialog(ledger.data_dir, ledger=ledger)
+    qtbot.addWidget(dlg)
+    return dlg
+
+
+def test_theme_and_auto_read_are_saved(qtbot, qapp, ledger):
+    dlg = dialog(qtbot, ledger)
+    assert dlg.theme_combo.currentData() == "system" and not dlg.auto_read_check.isChecked()
+    dlg.theme_combo.setCurrentIndex(dlg.theme_combo.findData("dark"))
+    dlg.auto_read_check.setChecked(True)
+    dlg._save()
+    cfg = rr.load_config(ledger.data_dir)
+    assert cfg["theme"] == "dark" and cfg["auto_read"] is True
+    assert theme.tokens() is theme.DARK  # その場で反映
+    dlg2 = dialog(qtbot, ledger)
+    assert dlg2.theme_combo.currentData() == "dark" and dlg2.auto_read_check.isChecked()
+    dlg2.theme_combo.setCurrentIndex(dlg2.theme_combo.findData("light"))
+    dlg2.auto_read_check.setChecked(False)
+    dlg2._save()
+    cfg = rr.load_config(ledger.data_dir)
+    assert cfg["theme"] == "light" and "auto_read" not in cfg
+    assert theme.tokens() is theme.LIGHT
+    assert theme.dark_for("dark", qapp) and not theme.dark_for("light", qapp)
+
+
+class CountingReader:
+    def __init__(self):
+        self.calls = 0
+
+    def read(self, path, accounts):
+        self.calls += 1
+        raise rr.ReadError("x")
+
+
+def test_auto_read_on_evidence(qtbot, ledger, tmp_path):
+    img = tmp_path / "r.png"
+    img.write_bytes(b"")
+    reader = CountingReader()
+    dlg = TransactionDialog(ledger, reader_factory=lambda: reader, auto_read=True)
+    qtbot.addWidget(dlg)
+    dlg.set_evidence_file(img)
+    qtbot.waitUntil(lambda: not dlg.reading)
+    assert reader.calls == 1
+    # AI が未設定なら、自動読み取りでは何も表示しない
+    dlg2 = TransactionDialog(ledger, reader_factory=lambda: None, auto_read=True)
+    qtbot.addWidget(dlg2)
+    dlg2.set_evidence_file(img)
+    assert not dlg2.read_status.isVisibleTo(dlg2)
+    # 既定は設定ファイルに従う（未設定なら自動では読まない）
+    dlg3 = TransactionDialog(ledger, reader_factory=lambda: reader)
+    qtbot.addWidget(dlg3)
+    dlg3.set_evidence_file(img)
+    assert reader.calls == 1
+
+
+def test_change_data_dir(qtbot, ledger, tmp_path):
+    dlg = dialog(qtbot, ledger)
+    new = tmp_path / "cloud"
+    new.mkdir()
+    dlg.choose_data_dir(new)
+    assert "新しい帳簿" in dlg.dir_note.text()
+    assert app_settings.saved_data_dir() is None  # 保存を押すまでは変えない
+    dlg._save()
+    assert app_settings.saved_data_dir() == new
+    dlg2 = dialog(qtbot, ledger)
+    dlg2.choose_data_dir(ledger.data_dir)
+    assert "帳簿を開きます" in dlg2.dir_note.text()
+    app_settings.set_saved_data_dir(None)
+    assert app_settings.saved_data_dir() is None
+
+
+def test_backup_contains_db_and_evidence_but_not_keys(qtbot, ledger, tmp_path):
+    ev = ledger.data_dir / Ledger.EVIDENCE_DIR / "2026" / "a.jpg"
+    ev.parent.mkdir(parents=True)
+    ev.write_bytes(b"jpeg")
+    rr.save_provider(ledger.data_dir, "openai", api_key="sk-secret")
+    dlg = dialog(qtbot, ledger)
+    result = dlg.make_backup(tmp_path / "out" / backup.default_name(date(2026, 11, 9)))
+    assert result.path.name == "TaxReturn-backup-20261109.zip" and result.files == 2
+    with zipfile.ZipFile(result.path) as z:
+        names = z.namelist()
+        assert set(names) == {"ledger.sqlite3", "evidence/2026/a.jpg", "README.txt"}
+        assert b"sk-secret" not in b"".join(z.read(n) for n in names)
+        z.extract("ledger.sqlite3", tmp_path / "restore")
+    con = sqlite3.connect(tmp_path / "restore" / "ledger.sqlite3")
+    assert con.execute("PRAGMA user_version").fetchone()[0] == 5
+    con.close()
+    assert "前回のバックアップ" in dlg.backup_status.text()
+    assert "last_backup" in rr.load_config(ledger.data_dir)
+    # 展開したフォルダはそのまま帳簿として開ける
+    restored = Ledger(tmp_path / "restore")
+    assert len(restored.accounts()) == len(ledger.accounts())
+    restored.close()
+
+
+def test_backup_refuses_inside_data_dir(ledger):
+    with pytest.raises(ValueError, match="外に"):
+        backup.create_backup(ledger, ledger.data_dir / "b.zip")

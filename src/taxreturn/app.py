@@ -21,14 +21,15 @@ def main(argv: list[str] | None = None) -> int:
         "--data-dir",
         type=Path,
         default=os.environ.get("TAXRETURN_DATA_DIR"),
-        help="帳簿データの保存先（既定: OS の標準のアプリデータフォルダ）",
+        help="帳簿データの保存先（既定: 設定画面で選んだフォルダ、なければ OS の標準のアプリデータフォルダ）",
     )
     args = parser.parse_args(argv)
 
     from PySide6.QtWidgets import QApplication, QMessageBox
 
     from taxreturn.core.ledger import Ledger, LedgerError
-    from taxreturn.ui import theme
+    from taxreturn.core.receipt_reader import load_config
+    from taxreturn.ui import app_settings, theme
     from taxreturn.ui.main_window import MainWindow
 
     app = QApplication(sys.argv[:1])
@@ -36,12 +37,13 @@ def main(argv: list[str] | None = None) -> int:
     app.setOrganizationName("TaxReturn")
     theme.apply(app)
 
-    data_dir = args.data_dir or default_data_dir()
+    data_dir = args.data_dir or app_settings.saved_data_dir() or default_data_dir()
     try:
         ledger = Ledger(data_dir)
     except LedgerError as e:
         QMessageBox.critical(None, "起動できません", str(e))
         return 1
+    theme.apply(app, theme.dark_for(load_config(ledger.data_dir).get("theme"), app))
 
     window = MainWindow(ledger)
     window.show()

@@ -4,6 +4,10 @@
     python tools/receipt_eval/run_eval.py                      # 3モデル × 同梱サンプル × 1回
     python tools/receipt_eval/run_eval.py --repeat 3 --models claude-sonnet-5-5 claude-haiku-5-5
     python tools/receipt_eval/run_eval.py --samples ~/receipts  # 自分のレシート（画像＋正解 JSON）
+    python tools/receipt_eval/run_eval.py --models claude-sonnet-5-5 openai:gpt-6-astra gemini:gemini-3.8-flash
+
+他社のモデルは「提供元:モデル」と書く（openai / gemini。キーは OPENAI_API_KEY / GEMINI_API_KEY）。
+OpenAI 互換の任意の API は custom:モデル と --base-url で指定する（キーは CUSTOM_API_KEY、なくてもよい）。
 
 サンプルは画像（.png/.jpg/.webp/.pdf）と、同じ名前の正解 .json の組。正解の形式は make_samples.py を参照。
 結果は results/<日時>/ に、1件ずつの記録（results.jsonl）と、モデルごとの集計（summary.md）を書く。
@@ -34,7 +38,7 @@ from taxreturn.core import receipt_reader as rr  # noqa: E402
 from taxreturn.core.ledger import Ledger  # noqa: E402
 
 MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
-# 1M トークンあたりの料金（米ドル、入力 / 出力）。2026-10 時点の公表値
+# 1M トークンあたりの料金（米ドル、入力 / 出力）。2026-10 時点の公表値。ここにないモデルは費用を 0 として表示する
 PRICES = {"claude-opus-5-5": (4.00, 20.00), "claude-sonnet-5-5": (2.00, 10.00), "claude-haiku-5-5": (0.10, 0.50)}
 FIELDS = ["kind", "date", "counterparty", "total", "accounts", "all"]
 EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf"}
@@ -87,13 +91,24 @@ def main() -> int:
     ap.add_argument("--samples", type=Path, default=Path(__file__).with_name("samples"))
     ap.add_argument("--repeat", type=int, default=1, help="同じサンプルを読む回数（ばらつきを見る）")
     ap.add_argument("--out", type=Path, default=Path(__file__).with_name("results"))
+    ap.add_argument("--base-url", help="custom:モデル を使うときの OpenAI 互換 API の URL")
     ap.add_argument("--yes", action="store_true", help="費用の確認を省く")
     args = ap.parse_args()
 
-    key = os.environ.get("ANTHROPIC_API_KEY")
-    if not key:
-        print("環境変数 ANTHROPIC_API_KEY を設定してください。", file=sys.stderr)
-        return 2
+    def split(spec: str) -> tuple[str, str]:
+        pid, _, model = spec.rpartition(":")
+        return (pid or "anthropic"), model
+
+    keys = {}
+    for spec in args.models:
+        pid, _ = split(spec)
+        if pid not in rr.PROVIDERS:
+            print(f"提供元「{pid}」は使えません（{', '.join(rr.PROVIDERS)}）。", file=sys.stderr)
+            return 2
+        keys[pid] = os.environ.get("CUSTOM_API_KEY") if pid == "custom" else rr.env_key(pid)
+        if pid != "custom" and not keys[pid]:
+            print(f"環境変数 {rr.PROVIDERS[pid].env} を設定してください。", file=sys.stderr)
+            return 2
     samples = load_samples(args.samples)
     if not samples:
         print(f"{args.samples} に画像と正解 JSON の組がありません。", file=sys.stderr)
@@ -111,7 +126,8 @@ def main() -> int:
     records = []
     with open(run_dir / "results.jsonl", "w", encoding="utf-8") as log:
         for model in args.models:
-            reader = rr.ClaudeReceiptReader(key, model)
+            pid, model_id = split(model)
+            reader = rr.make_reader(pid, keys[pid], model_id, args.base_url)
             for rep in range(args.repeat):
                 for path, truth in samples:
                     t0 = time.perf_counter()
