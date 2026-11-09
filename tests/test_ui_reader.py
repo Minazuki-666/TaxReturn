@@ -151,7 +151,7 @@ def test_settings_dialog_other_providers(qtbot, tmp_path, monkeypatch):
     qtbot.addWidget(dlg)
     assert dlg.key_edit.text() == "sk-ant-old"
     dlg.provider_combo.setCurrentIndex(dlg.provider_combo.findData("openai"))
-    assert dlg.key_edit.text() == "" and dlg.model() == "gpt-6.1-terra"
+    assert dlg.key_edit.text() == "" and dlg.model() == "latest:terra"
     dlg.key_edit.setText("sk-openai")
     dlg.model_combo.setEditText("gpt-new-model")  # 一覧にないモデル名も入力できる
     dlg.provider_combo.setCurrentIndex(dlg.provider_combo.findData("custom"))
@@ -160,9 +160,10 @@ def test_settings_dialog_other_providers(qtbot, tmp_path, monkeypatch):
     dlg.model_combo.setEditText("qwen-vl")
     dlg.provider_combo.setCurrentIndex(dlg.provider_combo.findData("openai"))
     assert dlg.key_edit.text() == "sk-openai" and dlg.model() == "gpt-new-model"  # 切り替えても入力は残る
+    dlg.local_only_check.setChecked(False)  # 外部の AI を使うので送信を許可する
     dlg._save()
     cfg = rr.load_config(tmp_path)
-    assert cfg["provider"] == "openai" and "anthropic_api_key" not in cfg
+    assert cfg["provider"] == "openai" and "anthropic_api_key" not in cfg and cfg["local_only"] is False
     assert cfg["providers"] == {
         "anthropic": {"api_key": "sk-ant-old"},
         "openai": {"api_key": "sk-openai", "model": "gpt-new-model"},

@@ -6,6 +6,9 @@
   openai     OpenAI（OpenAICompatibleReader、Chat Completions）
   gemini     Google Gemini（同上。Gemini の OpenAI 互換エンドポイントを使う）
   custom     その他の OpenAI 互換 API（URL を指定。OpenRouter や手元の Ollama など）
+  claude_code  手元の Claude Code（claude コマンド）。Claude のサブスクリプションのログインで読む
+  codex        手元の Codex CLI（codex コマンド）。ChatGPT のログインで読む
+モデルに「latest:<系統>」を指定すると、読み取りのたびに API のモデル一覧から最新版を選ぶ。
 読み取った結果はあくまで下書きで、利用者が入力画面で確認・修正してから保存する。
 
 API キーは提供元ごとの環境変数（ANTHROPIC_API_KEY など）か、データフォルダの config.json に保存した値を使う。
@@ -14,9 +17,14 @@ API キーは提供元ごとの環境変数（ANTHROPIC_API_KEY など）か、�
 from __future__ import annotations
 
 import base64
+import ipaddress
 import json
 import os
+import shutil
+import subprocess
+import tempfile
 import urllib.error
+import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import date
@@ -27,7 +35,9 @@ from typing import Callable, Protocol
 from taxreturn.core.accounts import Category, Kind
 from taxreturn.core.ledger import Account
 
-DEFAULT_MODEL = "claude-sonnet-5-5"  # 2026-11 の比較で正答率・速さ・費用の釣り合いが最もよかった
+# 2026-11 の比較で正答率・速さ・費用の釣り合いが最もよかった。最新版を選べなかったときにも使う
+DEFAULT_MODEL = "claude-sonnet-5-5"
+LATEST = "latest:"  # 「latest:sonnet」のように書くと、その系統の最新版を自動で選ぶ
 # サーバー側のフォールバック（fallbacks: "default"）を受け付けるモデル
 FALLBACK_MODELS = frozenset({"claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"})
 IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
@@ -110,21 +120,39 @@ class Provider:
     base_url: str | None = None  # OpenAI 互換 API の URL（custom は利用者が入力）
     key_hint: str = ""
     key_page: str = ""  # API キーを発行するページ
+    command: str | None = None  # 手元のコマンドで読む提供元（Claude Code・Codex）のコマンド名
+    fallbacks: tuple[tuple[str, str], ...] = ()  # latest:<系統> で一覧を取れなかったときに使うモデル
+
+    @property
+    def is_cli(self) -> bool:
+        return self.command is not None
+
+    @property
+    def needs_key(self) -> bool:
+        return not self.is_cli and self.id != "custom"
 
 
 PROVIDERS: dict[str, Provider] = {p.id: p for p in (
-    Provider("anthropic", "Anthropic（Claude）", DEFAULT_MODEL, (
-        ("claude-sonnet-5-5", "Claude Sonnet 5.5（精度・速さ・費用のバランス）"),
-        ("claude-opus-5-5", "Claude Opus 5.5（最上位）"),
-        ("claude-haiku-5-5", "Claude Haiku 5.5（最も安い）"),
-    ), env="ANTHROPIC_API_KEY", key_hint="sk-ant-…", key_page="https://console.anthropic.com"),
+    Provider("anthropic", "Anthropic（Claude API）", "latest:sonnet", (
+        ("latest:sonnet", "Sonnet の最新版（自動）"),
+        ("latest:opus", "Opus の最新版（自動）"),
+        ("latest:haiku", "Haiku の最新版（自動）"),
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5（固定）"),
+        ("claude-opus-5-5", "Claude Opus 5.5（固定）"),
+        ("claude-haiku-5-5", "Claude Haiku 5.5（固定）"),
+    ), env="ANTHROPIC_API_KEY", key_hint="sk-ant-…", key_page="https://console.anthropic.com",
+        fallbacks=(("sonnet", "claude-sonnet-5-5"), ("opus", "claude-opus-5-5"), ("haiku", "claude-haiku-5-5"))),
     # OpenAI のモデル ID は https://developers.openai.com/api/docs/models の各モデルのページによる
-    Provider("openai", "OpenAI（ChatGPT）", "gpt-6.1-terra", (
-        ("gpt-6.1-terra", "Terra（GPT-6.1 Terra・バランス）"),
-        ("gpt-6.1-sol", "Sol（GPT-6.1 Sol・最上位）"),
-        ("gpt-6-luna", "Luna（GPT-6 Luna・速くて安い）"),
+    Provider("openai", "OpenAI（API）", "latest:terra", (
+        ("latest:terra", "Terra の最新版（自動・バランス）"),
+        ("latest:sol", "Sol の最新版（自動・最上位）"),
+        ("latest:luna", "Luna の最新版（自動・速くて安い）"),
+        ("gpt-6.1-terra", "GPT-6.1 Terra（固定）"),
+        ("gpt-6.1-sol", "GPT-6.1 Sol（固定）"),
+        ("gpt-6-luna", "GPT-6 Luna（固定）"),
     ), env="OPENAI_API_KEY", base_url="https://api.openai.com/v1", key_hint="sk-…",
-        key_page="https://platform.openai.com/api-keys"),
+        key_page="https://platform.openai.com/api-keys",
+        fallbacks=(("terra", "gpt-6.1-terra"), ("sol", "gpt-6.1-sol"), ("luna", "gpt-6-luna"))),
     # -latest は Google が常に最新版へ切り替える別名（https://ai.google.dev/gemini-api/docs/models）
     Provider("gemini", "Google（Gemini）", "gemini-flash-latest", (
         ("gemini-flash-latest", "Gemini Flash（最新版）"),
@@ -132,6 +160,16 @@ PROVIDERS: dict[str, Provider] = {p.id: p for p in (
     ), env="GEMINI_API_KEY", base_url="https://generativelanguage.googleapis.com/v1beta/openai",
         key_hint="AIza…", key_page="https://aistudio.google.com/apikey"),
     Provider("custom", "その他（OpenAI 互換 API）", "", (), key_hint="不要な場合は空欄"),
+    # 手元のコマンド。モデルを指定しなければ、各コマンドの既定（その時点の最新）を使う
+    Provider("claude_code", "Claude Code（Claude のサブスクリプション）", "", (
+        ("", "自動（Claude Code の既定）"),
+        ("sonnet", "Sonnet の最新版"),
+        ("opus", "Opus の最新版"),
+        ("haiku", "Haiku の最新版"),
+    ), command="claude", key_page="https://code.claude.com/docs/en/setup"),
+    Provider("codex", "Codex（ChatGPT のサブスクリプション）", "", (
+        ("", "自動（Codex の既定）"),
+    ), command="codex", key_page="https://developers.openai.com/codex/cli"),
 )}
 DEFAULT_PROVIDER = "anthropic"
 
@@ -182,6 +220,46 @@ def api_key(data_dir: Path, pid: str | None = None) -> str | None:
     """API キー。環境変数があればそちらを優先する。"""
     pid = pid or provider_id(data_dir)
     return env_key(pid) or provider_settings(data_dir, pid).get("api_key") or None
+
+
+# ------------------------------------------------------------------ 最新モデルの自動選択
+_latest_cache: dict[tuple[str, str], str] = {}
+
+
+def latest_family(model: str | None) -> str | None:
+    return model[len(LATEST):] if model and model.startswith(LATEST) else None
+
+
+def pick_latest(models: list[tuple[str, float]], family: str) -> str | None:
+    """(モデル ID, 公開日時) の一覧から、系統名を含む最新のモデルを選ぶ。
+
+    日付つきの版（…-20261001 など）と別名が並ぶときは、公開日時が新しいほうを選ぶ。
+    """
+    cands = [(created, mid) for mid, created in models if family in mid.lower().split("-")
+             or f"-{family}" in mid.lower()]
+    return max(cands)[1] if cands else None
+
+
+def resolve_model(pid: str, model: str, fetch: Callable[[], list[tuple[str, float]]],
+                  cache_key: str = "") -> tuple[str, str | None]:
+    """latest:<系統> を実際のモデル ID にする。返り値は (モデル ID, 利用者への注記)。"""
+    family = latest_family(model)
+    if family is None:
+        return model, None
+    key = (pid + cache_key, family)
+    if key in _latest_cache:
+        return _latest_cache[key], None
+    fallback = dict(PROVIDERS[pid].fallbacks).get(family)
+    try:
+        found = pick_latest(fetch(), family)
+    except Exception:  # noqa: BLE001  一覧が取れなくても読み取りは続ける
+        found = None
+    if found:
+        _latest_cache[key] = found
+        return found, None
+    if fallback:
+        return fallback, f"最新のモデルを調べられなかったため {fallback} を使いました。"
+    raise ReadError(f"「{family}」の最新モデルが見つかりませんでした。設定でモデルを選び直してください。")
 
 
 # ------------------------------------------------------------------ 入力ファイル
@@ -402,14 +480,24 @@ class ClaudeReceiptReader:
             client = anthropic.Anthropic(api_key=api_key, timeout=120.0, max_retries=2)
         self.client = client
         self.model = model
+        self.used_model: str | None = None  # 実際に使ったモデル（latest: を解決した後）
         self.last_usage = None
+
+    def _list_models(self) -> list[tuple[str, float]]:
+        out = []
+        for m in self.client.models.list(limit=100):
+            created = getattr(m, "created_at", None)
+            out.append((m.id, created.timestamp() if hasattr(created, "timestamp") else 0.0))
+        return out
 
     def read(self, path: Path, accounts: list[Account]) -> ReceiptDraft:
         import anthropic
 
+        model, note = resolve_model("anthropic", self.model, self._list_models)
+        self.used_model = model
         names, account_list = _account_prompt(accounts)
         request = dict(
-            model=self.model,
+            model=model,
             max_tokens=16000,
             system=SYSTEM_PROMPT,
             messages=[{
@@ -422,7 +510,7 @@ class ClaudeReceiptReader:
             output_config={"format": {"type": "json_schema", "schema": output_schema(names)}},
         )
         try:
-            if self.model in FALLBACK_MODELS:
+            if model in FALLBACK_MODELS or latest_family(self.model) in ("sonnet", "opus"):
                 # 安全上の理由で断られた場合は、サーバー側で別のモデルに切り替えて続ける
                 response = self.client.beta.messages.create(
                     **request, betas=["server-side-fallback-2026-07-01"], fallbacks="default")
@@ -452,7 +540,10 @@ class ClaudeReceiptReader:
             data = json.loads(text)
         except ValueError as e:
             raise ReadError("読み取り結果を解釈できませんでした。もう一度試してください。") from e
-        return to_draft(data, accounts)
+        draft = to_draft(data, accounts)
+        if note:
+            draft.notes.append(note)
+        return draft
 
 
 # ------------------------------------------------------------------ OpenAI 互換 API
@@ -499,7 +590,8 @@ class OpenAICompatibleReader:
     出力は response_format の JSON スキーマ（strict）で固定する。PDF はページごとの画像にして送る。
     """
 
-    def __init__(self, api_key: str | None, model: str, base_url: str, transport: Transport | None = None):
+    def __init__(self, api_key: str | None, model: str, base_url: str, transport: Transport | None = None,
+                 pid: str = "custom", models_fetcher: Callable[[], list[tuple[str, float]]] | None = None):
         if not model:
             raise ReadError("モデルが設定されていません。「設定」でモデル名を入力してください。")
         if not base_url:
@@ -508,24 +600,39 @@ class OpenAICompatibleReader:
         self.model = model
         self.base_url = base_url.rstrip("/")
         self.transport = transport or _urllib_transport
+        self.pid = pid
+        self.models_fetcher = models_fetcher or self._list_models
+        self.used_model: str | None = None
         self.last_usage = None
 
-    def request_body(self, path: Path, accounts: list[Account]) -> dict:
+    def _headers(self) -> dict:
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        return headers
+
+    def _list_models(self) -> list[tuple[str, float]]:
+        req = urllib.request.Request(f"{self.base_url}/models", headers=self._headers())
+        with urllib.request.urlopen(req, timeout=30) as r:
+            data = json.loads(r.read().decode("utf-8"))
+        return [(m["id"].removeprefix("models/"), float(m.get("created") or 0)) for m in data.get("data", [])]
+
+    def request_body(self, path: Path, accounts: list[Account], model: str | None = None) -> dict:
         names, account_list = _account_prompt(accounts)
         content = [{"type": "image_url", "image_url": {"url": u}} for u in image_urls(path)]
         content.append({"type": "text", "text": USER_TEXT.format(accounts=account_list)})
         return {
-            "model": self.model,
+            "model": model or self.model,
             "messages": [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": content}],
             "response_format": {"type": "json_schema", "json_schema": {
                 "name": "receipt", "strict": True, "schema": output_schema(names)}},
         }
 
     def read(self, path: Path, accounts: list[Account]) -> ReceiptDraft:
-        body = self.request_body(path, accounts)
-        headers = {"Content-Type": "application/json"}
-        if self.api_key:
-            headers["Authorization"] = f"Bearer {self.api_key}"
+        model, note = resolve_model(self.pid, self.model, self.models_fetcher, cache_key=self.base_url)
+        self.used_model = model
+        body = self.request_body(path, accounts, model)
+        headers = self._headers()
         try:
             status, payload = self.transport(f"{self.base_url}/chat/completions", headers, body)
         except (urllib.error.URLError, TimeoutError, OSError) as e:
@@ -537,7 +644,7 @@ class OpenAICompatibleReader:
             if status == 403:
                 raise ReadError(f"この API キーではこのモデルを使えません。{detail}".strip())
             if status == 404:
-                raise ReadError(f"モデル「{self.model}」または API の URL が見つかりません。設定を確認してください。")
+                raise ReadError(f"モデル「{model}」または API の URL が見つかりません。設定を確認してください。")
             if status == 429:
                 raise ReadError("API の利用上限に達しました。しばらく待ってからやり直してください。")
             if status == 400:
@@ -567,7 +674,157 @@ class OpenAICompatibleReader:
             data = json.loads(text)
         except ValueError as e:
             raise ReadError("読み取り結果を解釈できませんでした。もう一度試してください。") from e
+        draft = to_draft(data, accounts)
+        if note:
+            draft.notes.append(note)
+        return draft
+
+
+# ------------------------------------------------------------------ 手元のコマンド（Claude Code・Codex）
+CLI_PROMPT = (SYSTEM_PROMPT + "\n\n" + USER_TEXT +
+              "\n証憑のファイル: {files}\nファイルを読む以外の操作はしないでください。"
+              "結果は指定された JSON 形式だけで返してください。")
+CLI_TIMEOUT = 300
+
+# (コマンド, 引数, 標準入力, 作業フォルダ) を受けて (終了コード, 標準出力, 標準エラー) を返す関数
+Runner = Callable[[list[str], str, Path], tuple[int, str, str]]
+
+
+def _run(args: list[str], stdin: str, cwd: Path) -> tuple[int, str, str]:
+    try:
+        p = subprocess.run(args, input=stdin, cwd=cwd, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", timeout=CLI_TIMEOUT,
+                           creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except subprocess.TimeoutExpired as e:
+        raise ReadError(f"読み取りが {CLI_TIMEOUT // 60} 分で終わりませんでした。もう一度試してください。") from e
+    return p.returncode, p.stdout, p.stderr
+
+
+class _CliReader:
+    """手元のコマンドで証憑を読む共通部分。証憑は一時フォルダに写してから渡す。"""
+
+    provider = ""
+    install_hint = ""
+
+    def __init__(self, model: str | None = None, command: str | None = None, runner: Runner | None = None):
+        self.model = model or None
+        self.command = command or PROVIDERS[self.provider].command
+        self.runner = runner or _run
+        self.used_model = self.model
+        self.last_usage = None
+
+    def executable(self) -> str:
+        exe = shutil.which(self.command)
+        if exe is None:
+            raise ReadError(f"{self.command} コマンドが見つかりません。{self.install_hint}")
+        return exe
+
+    def read(self, path: Path, accounts: list[Account]) -> ReceiptDraft:
+        exe = self.executable()
+        with tempfile.TemporaryDirectory(prefix="taxreturn-") as tmp:
+            work = Path(tmp)
+            files = self.prepare_files(Path(path), work)
+            names, account_list = _account_prompt(accounts)
+            prompt = CLI_PROMPT.format(accounts=account_list, files="、".join(f.name for f in files))
+            schema = output_schema(names)
+            code, out, err = self.runner(self.args(exe, files, schema, work), prompt, work)
+            data = self.parse(code, out, err, work)
         return to_draft(data, accounts)
+
+    def prepare_files(self, path: Path, work: Path) -> list[Path]:
+        dest = work / ("receipt" + path.suffix.lower())
+        shutil.copyfile(path, dest)
+        return [dest]
+
+    @staticmethod
+    def _fail(code: int, detail: str) -> ReadError:
+        detail = (detail or "").strip().splitlines()
+        tail = detail[-1][:200] if detail else ""
+        lowered = tail.lower()
+        if any(w in lowered for w in ("login", "log in", "auth", "unauthorized", "credential")):
+            return ReadError(f"ログインが必要です。ターミナルで一度ログインしてください。（{tail}）")
+        return ReadError(f"読み取りに失敗しました（終了コード {code}）。{tail}".strip())
+
+
+class ClaudeCodeReader(_CliReader):
+    """手元の Claude Code（claude -p）で読む。料金は Claude のサブスクリプション（または Claude Code の設定）による。"""
+
+    provider = "claude_code"
+    install_hint = ("Claude Code をインストールし、ターミナルで claude を一度起動してログインしてください"
+                    "（https://code.claude.com/docs/en/setup）。")
+
+    def args(self, exe: str, files: list[Path], schema: dict, work: Path) -> list[str]:
+        args = [exe, "-p", "--output-format", "json", "--json-schema", json.dumps(schema, ensure_ascii=False),
+                "--tools", "Read", "--allowedTools", "Read", "--no-session-persistence", "--max-turns", "6"]
+        if self.model:
+            args += ["--model", self.model]
+        return args
+
+    def parse(self, code: int, out: str, err: str, work: Path) -> dict:
+        try:
+            result = json.loads(out)
+        except ValueError:
+            raise self._fail(code, err or out) from None
+        if not isinstance(result, dict):
+            raise self._fail(code, err)
+        self.used_model = self.model
+        self.last_usage = SimpleNamespace(**{k: (result.get("usage") or {}).get(k, 0)
+                                             for k in ("input_tokens", "output_tokens")})
+        if result.get("is_error") or code != 0:
+            raise self._fail(code, str(result.get("result") or err))
+        data = result.get("structured_output")
+        if not isinstance(data, dict):
+            raise ReadError("この証憑は読み取れませんでした。手で入力してください。")
+        return data
+
+
+class CodexReader(_CliReader):
+    """手元の Codex CLI（codex exec）で読む。料金は ChatGPT のプラン（または Codex の設定）による。"""
+
+    provider = "codex"
+    install_hint = ("Codex CLI をインストールし、ターミナルで codex を一度起動してログインしてください"
+                    "（https://developers.openai.com/codex/cli）。")
+
+    def prepare_files(self, path: Path, work: Path) -> list[Path]:
+        if path.suffix.lower() != ".pdf":
+            if path.suffix.lower() in IMAGE_TYPES:
+                return super().prepare_files(path, work)
+            raw, _media = _shrink_image(path)  # HEIC などは JPEG にする
+            dest = work / "receipt.jpg"
+            dest.write_bytes(raw)
+            return [dest]
+        out = []
+        for i, page in enumerate(_pdf_page_images(path), 1):  # codex には画像で渡す
+            f = work / f"receipt-p{i}.jpg"
+            f.write_bytes(page)
+            out.append(f)
+        return out
+
+    def args(self, exe: str, files: list[Path], schema: dict, work: Path) -> list[str]:
+        (work / "schema.json").write_text(json.dumps(schema, ensure_ascii=False), encoding="utf-8")
+        args = [exe, "exec", "--skip-git-repo-check", "--ephemeral", "--sandbox", "read-only",
+                "--color", "never", "-C", str(work), "--output-schema", str(work / "schema.json"),
+                "-o", str(work / "result.json")]
+        for f in files:
+            args += ["--image", str(f)]
+        if self.model:
+            args += ["--model", self.model]
+        return args + ["-"]  # 指示は標準入力で渡す（Windows でも引数の書き方に左右されない）
+
+    def parse(self, code: int, out: str, err: str, work: Path) -> dict:
+        result = work / "result.json"
+        if code != 0 or not result.exists():
+            raise self._fail(code, err or out)
+        text = result.read_text(encoding="utf-8").strip()
+        if text.startswith("```"):
+            text = text.strip("`").removeprefix("json").strip()
+        try:
+            data = json.loads(text)
+        except ValueError as e:
+            raise ReadError("読み取り結果を解釈できませんでした。もう一度試してください。") from e
+        if not isinstance(data, dict):
+            raise ReadError("読み取り結果を解釈できませんでした。もう一度試してください。")
+        return data
 
 
 def make_reader(pid: str, key: str | None, model: str | None = None, base_url: str | None = None,
@@ -577,17 +834,70 @@ def make_reader(pid: str, key: str | None, model: str | None = None, base_url: s
     model = model or p.default_model
     if pid == "anthropic":
         return ClaudeReceiptReader(key or "", model, **kw)
-    return OpenAICompatibleReader(key, model, base_url or p.base_url or "", **kw)
+    if pid == "claude_code":
+        return ClaudeCodeReader(model, **kw)
+    if pid == "codex":
+        return CodexReader(model, **kw)
+    return OpenAICompatibleReader(key, model, base_url or p.base_url or "", pid=pid, **kw)
+
+
+# ------------------------------------------------------------------ 外部送信しない設定
+def local_only(data_dir: Path) -> bool:
+    """証憑を外部に送らない設定か（初期値は送らない）。"""
+    return load_config(data_dir).get("local_only", True) is not False
+
+
+def is_local_url(url: str | None) -> bool:
+    """URL の行き先がこの PC か家庭・社内のネットワーク内か（localhost・127.0.0.1・192.168.x.x など）。"""
+    host = (urllib.parse.urlparse(url or "").hostname or "").lower()
+    if not host:
+        return False
+    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return ip.is_loopback or ip.is_private or ip.is_link_local
+
+
+def sends_outside(pid: str, base_url: str | None = None) -> bool:
+    """この提供元を使うと証憑が外部（インターネット上の会社のサーバー）に送られるか。"""
+    return not (pid == "custom" and is_local_url(base_url))
+
+
+class BlockedReader:
+    """外部送信しない設定のときに、外部の AI の代わりに返す。読み取ろうとすると理由を伝える。"""
+
+    def __init__(self, label: str):
+        self.label = label
+
+    def read(self, path: Path, accounts: list[Account]) -> ReceiptDraft:
+        raise ReadError(
+            f"「証憑を外部に送信しない」設定のため、{self.label} では読み取れません。"
+            "手元の AI（「その他（OpenAI 互換 API）」で Ollama などの URL を指定）を使うか、"
+            "左下の「設定」で外部送信を許可してください。")
+
+
+def reader_ready(data_dir: Path) -> bool:
+    """読み取りがすぐ使える状態か（設定済みで、外部送信の制限にもかからない）。"""
+    reader = default_reader(data_dir)
+    return reader is not None and not isinstance(reader, BlockedReader)
 
 
 def default_reader(data_dir: Path) -> ReceiptReader | None:
-    """設定された読み取りの仕組みを返す。必要な設定（API キーなど）がなければ None。"""
+    """設定された読み取りの仕組みを返す。必要な設定（API キーなど）がなければ None。
+
+    Claude Code・Codex はキーが要らないので常に返す（コマンドがなければ読み取り時に案内する）。
+    """
     pid = provider_id(data_dir)
     s = provider_settings(data_dir, pid)
     key = api_key(data_dir, pid)
     if pid == "custom":
         if not (s.get("base_url") and s.get("model")):
             return None
-    elif not key:
+    elif PROVIDERS[pid].needs_key and not key:
         return None
+    if local_only(data_dir) and sends_outside(pid, s.get("base_url")):
+        return BlockedReader(PROVIDERS[pid].label)
     return make_reader(pid, key, s.get("model"), s.get("base_url"))

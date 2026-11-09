@@ -160,7 +160,7 @@ def test_claude_reader_errors(ledger, receipt, client, msg):
 def test_config_roundtrip(tmp_path, monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     assert rr.api_key(tmp_path) is None and rr.default_reader(tmp_path) is None
-    rr.save_config(tmp_path, anthropic_api_key="sk-test", model="claude-sonnet-5-5")
+    rr.save_config(tmp_path, anthropic_api_key="sk-test", model="claude-sonnet-5-5", local_only=False)
     assert rr.api_key(tmp_path) == "sk-test"
     if os.name == "posix":
         assert stat.S_IMODE(rr.config_path(tmp_path).stat().st_mode) == 0o600
@@ -287,6 +287,7 @@ def test_openai_reader_errors(ledger, receipt, transport, msg):
 def test_provider_config(tmp_path, monkeypatch):
     for env in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"):
         monkeypatch.delenv(env, raising=False)
+    rr.save_config(tmp_path, local_only=False)
     rr.save_provider(tmp_path, "gemini", api_key="AIza-1", model="gemini-flash-latest")
     assert rr.provider_id(tmp_path) == "gemini"
     assert rr.provider_settings(tmp_path, "gemini") == {"api_key": "AIza-1"}  # 既定モデルは保存しない
@@ -300,8 +301,202 @@ def test_provider_config(tmp_path, monkeypatch):
 
 def test_provider_model_choices():
     ids = lambda pid: [m for m, _ in rr.PROVIDERS[pid].models]  # noqa: E731
-    assert ids("openai") == ["gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna"]
+    assert ids("openai")[:3] == ["latest:terra", "latest:sol", "latest:luna"]
+    assert {"gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna"} <= set(ids("openai"))
     assert ids("gemini") == ["gemini-flash-latest", "gemini-flash-lite-latest"]
-    assert ids("anthropic")[0] == rr.DEFAULT_MODEL == "claude-sonnet-5-5"
+    assert ids("anthropic")[0] == "latest:sonnet" and rr.DEFAULT_MODEL in ids("anthropic")
+    assert ids("claude_code")[0] == "" and ids("codex") == [""]
     for p in rr.PROVIDERS.values():
         assert not p.models or p.default_model in ids(p.id)
+        for family, fixed in p.fallbacks:
+            assert f"latest:{family}" in ids(p.id) and fixed in ids(p.id)
+
+
+# ------------------------------------------------------------------ 最新モデルの自動選択
+@pytest.fixture(autouse=True)
+def clear_latest_cache():
+    rr._latest_cache.clear()
+    yield
+    rr._latest_cache.clear()
+
+
+def test_pick_latest():
+    models = [("claude-sonnet-5-5", 100), ("claude-opus-5-5", 120), ("claude-sonnet-6", 200),
+              ("claude-haiku-5-5", 300), ("claude-sonnet-5-5-20261001", 150)]
+    assert rr.pick_latest(models, "sonnet") == "claude-sonnet-6"
+    assert rr.pick_latest(models, "opus") == "claude-opus-5-5"
+    assert rr.pick_latest([("gpt-6-luna", 1), ("gpt-6.1-terra", 5), ("gpt-6.2-terra", 9)], "terra") == "gpt-6.2-terra"
+    assert rr.pick_latest(models, "fable") is None
+
+
+def test_resolve_model_uses_cache_and_fallback():
+    calls = []
+
+    def fetch():
+        calls.append(1)
+        return [("claude-sonnet-6", 2), ("claude-sonnet-5-5", 1)]
+
+    assert rr.resolve_model("anthropic", "claude-opus-5-5", fetch) == ("claude-opus-5-5", None)
+    assert rr.resolve_model("anthropic", "latest:sonnet", fetch) == ("claude-sonnet-6", None)
+    assert rr.resolve_model("anthropic", "latest:sonnet", fetch) == ("claude-sonnet-6", None)
+    assert len(calls) == 1  # 2回目は一覧を取り直さない
+
+    def broken():
+        raise OSError("offline")
+
+    model, note = rr.resolve_model("openai", "latest:sol", broken)
+    assert model == "gpt-6.1-sol" and "調べられなかった" in note
+    with pytest.raises(rr.ReadError, match="見つかりません"):
+        rr.resolve_model("custom", "latest:foo", broken)
+
+
+def test_claude_reader_resolves_latest(ledger, receipt):
+    client = FakeClient(json.dumps(amazon_json(), ensure_ascii=False))
+    client.models = SimpleNamespace(list=lambda limit: [
+        SimpleNamespace(id="claude-sonnet-6", created_at=__import__("datetime").datetime(2026, 11, 1)),
+        SimpleNamespace(id="claude-sonnet-5-5", created_at=__import__("datetime").datetime(2026, 5, 1)),
+    ])
+    reader = rr.ClaudeReceiptReader("k", "latest:sonnet", client=client)
+    d = reader.read(receipt, ledger.accounts())
+    assert client.calls[0]["model"] == "claude-sonnet-6" == reader.used_model
+    assert client.calls[0]["fallbacks"] == "default" and d.notes == []
+
+
+def test_claude_reader_latest_falls_back_with_note(ledger, receipt):
+    client = FakeClient(json.dumps(amazon_json(), ensure_ascii=False))  # models.list がない
+    d = rr.ClaudeReceiptReader("k", "latest:haiku", client=client).read(receipt, ledger.accounts())
+    assert client.calls[0]["model"] == "claude-haiku-5-5"
+    assert "fallbacks" not in client.calls[0]
+    assert any("claude-haiku-5-5" in n for n in d.notes)
+
+
+def test_openai_reader_resolves_latest(ledger, receipt):
+    t = FakeTransport(payload=chat_payload(json.dumps(amazon_json())))
+    reader = rr.make_reader("openai", "sk", transport=t,
+                            models_fetcher=lambda: [("gpt-6.1-terra", 1), ("gpt-6.2-terra", 2), ("gpt-7-sol", 3)])
+    assert reader.model == "latest:terra"
+    reader.read(receipt, ledger.accounts())
+    assert t.calls[0][2]["model"] == "gpt-6.2-terra"
+
+
+# ------------------------------------------------------------------ Claude Code・Codex
+class FakeRunner:
+    def __init__(self, code=0, out="", err="", write=None):
+        self.calls = []
+        self.code, self.out, self.err, self.write = code, out, err, write
+
+    def __call__(self, args, stdin, cwd):
+        self.calls.append((args, stdin, cwd, sorted(p.name for p in cwd.iterdir())))
+        if self.write:
+            (cwd / "result.json").write_text(self.write, encoding="utf-8")
+        return self.code, self.out, self.err
+
+
+@pytest.fixture
+def fake_which(monkeypatch):
+    monkeypatch.setattr(rr.shutil, "which", lambda cmd: f"/usr/bin/{cmd}")
+
+
+def test_claude_code_reader(ledger, receipt, fake_which):
+    out = json.dumps({"type": "result", "is_error": False, "result": "",
+                      "structured_output": amazon_json(), "usage": {"input_tokens": 10, "output_tokens": 5}})
+    run = FakeRunner(out=out)
+    reader = rr.make_reader("claude_code", None, runner=run)
+    d = reader.read(receipt, ledger.accounts())
+    assert d.total == 8427 and len(d.items) == 2
+    args, stdin, cwd, files = run.calls[0]
+    assert args[:4] == ["/usr/bin/claude", "-p", "--output-format", "json"]
+    schema = json.loads(args[args.index("--json-schema") + 1])
+    assert "研究奨励費" in schema["properties"]["items"]["items"]["properties"]["account"]["enum"]
+    assert args[args.index("--tools") + 1] == "Read" and "--model" not in args  # 既定（最新）を使う
+    assert files == ["receipt.png"] and "receipt.png" in stdin and "科目一覧" in stdin
+    assert not cwd.exists()  # 一時フォルダは片づける
+    rr.make_reader("claude_code", None, "opus", runner=run).read(receipt, ledger.accounts())
+    assert run.calls[1][0][-2:] == ["--model", "opus"]
+
+
+@pytest.mark.parametrize("run, msg", [
+    (FakeRunner(code=1, out=json.dumps({"is_error": True, "result": "Not logged in · Please run /login"})), "ログイン"),
+    (FakeRunner(out=json.dumps({"is_error": False, "result": "sorry"})), "読み取れません"),
+    (FakeRunner(code=2, out="", err="boom"), "boom"),
+])
+def test_claude_code_errors(ledger, receipt, fake_which, run, msg):
+    with pytest.raises(rr.ReadError, match=msg):
+        rr.make_reader("claude_code", None, runner=run).read(receipt, ledger.accounts())
+
+
+def test_cli_missing_command(ledger, receipt, monkeypatch):
+    monkeypatch.setattr(rr.shutil, "which", lambda cmd: None)
+    with pytest.raises(rr.ReadError, match="claude コマンドが見つかりません"):
+        rr.make_reader("claude_code", None).read(receipt, ledger.accounts())
+    with pytest.raises(rr.ReadError, match="codex コマンドが見つかりません"):
+        rr.make_reader("codex", None).read(receipt, ledger.accounts())
+
+
+def test_codex_reader(ledger, receipt, fake_which):
+    run = FakeRunner(write=json.dumps(amazon_json(), ensure_ascii=False))
+    d = rr.make_reader("codex", None, runner=run).read(receipt, ledger.accounts())
+    assert d.total == 8427
+    args, stdin, cwd, files = run.calls[0]
+    assert args[:3] == ["/usr/bin/codex", "exec", "--skip-git-repo-check"]
+    assert args[args.index("--sandbox") + 1] == "read-only" and args[-1] == "-"
+    assert args[args.index("--image") + 1].endswith("receipt.png")
+    assert "--model" not in args and "schema.json" in files and "科目一覧" in stdin
+    with pytest.raises(rr.ReadError, match="終了コード 1"):
+        rr.make_reader("codex", None, runner=FakeRunner(code=1, err="error: something")).read(
+            receipt, ledger.accounts())
+
+
+def test_codex_pdf_pages_become_images(qtbot, tmp_path, ledger, fake_which):
+    from PySide6.QtGui import QPageSize, QPainter, QPdfWriter
+
+    pdf = tmp_path / "r.pdf"
+    w = QPdfWriter(str(pdf))
+    w.setPageSize(QPageSize(QPageSize.A6))
+    p = QPainter(w)
+    p.drawText(100, 100, "領収書")
+    p.end()
+    run = FakeRunner(write=json.dumps(amazon_json()))
+    rr.make_reader("codex", None, runner=run).read(pdf, ledger.accounts())
+    assert "receipt-p1.jpg" in run.calls[0][3]
+
+
+def test_cli_providers_need_no_key(tmp_path, monkeypatch):
+    for env in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.delenv(env, raising=False)
+    rr.save_config(tmp_path, local_only=False)
+    rr.save_provider(tmp_path, "claude_code")
+    assert isinstance(rr.default_reader(tmp_path), rr.ClaudeCodeReader)
+    rr.save_provider(tmp_path, "codex", model="gpt-6.1-terra")
+    reader = rr.default_reader(tmp_path)
+    assert isinstance(reader, rr.CodexReader) and reader.model == "gpt-6.1-terra"
+
+
+
+# ------------------------------------------------------------------ 外部送信しない設定
+@pytest.mark.parametrize("url, local", [
+    ("http://localhost:11434/v1", True), ("http://127.0.0.1:1234/v1", True), ("http://[::1]:8080/v1", True),
+    ("http://192.168.1.20:11434/v1", True), ("http://10.0.0.5/v1", True), ("http://mybox.local:11434/v1", True),
+    ("https://openrouter.ai/api/v1", False), ("https://api.openai.com/v1", False), ("", False), (None, False),
+])
+def test_is_local_url(url, local):
+    assert rr.is_local_url(url) is local
+
+
+def test_local_only_blocks_cloud_by_default(tmp_path, ledger, receipt, monkeypatch):
+    for env in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.delenv(env, raising=False)
+    assert rr.local_only(tmp_path)  # 初期値は「外部に送らない」
+    for pid in ("anthropic", "openai", "gemini", "claude_code", "codex"):
+        rr.save_provider(tmp_path, pid, api_key="k" if rr.PROVIDERS[pid].needs_key else None)
+        reader = rr.default_reader(tmp_path)
+        assert isinstance(reader, rr.BlockedReader) and not rr.reader_ready(tmp_path)
+        with pytest.raises(rr.ReadError, match="外部に送信しない"):
+            reader.read(receipt, ledger.accounts())
+    rr.save_provider(tmp_path, "custom", model="qwen-vl", base_url="https://openrouter.ai/api/v1")
+    assert isinstance(rr.default_reader(tmp_path), rr.BlockedReader)
+    rr.save_provider(tmp_path, "custom", model="qwen-vl", base_url="http://localhost:11434/v1")
+    assert isinstance(rr.default_reader(tmp_path), rr.OpenAICompatibleReader) and rr.reader_ready(tmp_path)
+    rr.save_config(tmp_path, local_only=False)
+    rr.save_provider(tmp_path, "anthropic", api_key="k")
+    assert isinstance(rr.default_reader(tmp_path), rr.ClaudeReceiptReader)

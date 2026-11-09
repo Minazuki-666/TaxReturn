@@ -54,6 +54,9 @@
   - 使うには、使用者自身の AI の API キーが必要です。初めて起動したときに登録画面が開きます（「あとで設定する」で飛ばせます）。あとから左下の「設定」で、使う AI（Anthropic / OpenAI / Google Gemini / その他の OpenAI 互換 API）とキー・モデルを登録します。環境変数 `ANTHROPIC_API_KEY`・`OPENAI_API_KEY`・`GEMINI_API_KEY` があればそちらを優先します
   - Claude は Sonnet 5.5（既定）・Opus 5.5・Haiku 5.5 から選べます。モデル欄には一覧にないモデル名も入力できます。「その他」では OpenRouter や手元の Ollama など、Chat Completions 形式の API の URL を指定できます
   - OpenAI 互換の API には PDF をページごとの画像（先頭3ページまで）にして送ります
+  - **Claude Code・Codex 連携**：使う AI に「Claude Code」「Codex」を選ぶと、この PC にインストールした `claude` / `codex` コマンドで読み取ります。API キーは不要で、Claude や ChatGPT のサブスクリプションの範囲で使えます（事前にそれぞれのコマンドでログインしておく）
+  - **最新モデルの自動選択**：モデルで「Sonnet の最新版（自動）」などを選ぶと、読み取りのたびに各社のモデル一覧から最新版を選びます（Claude API・OpenAI）。Gemini は `-latest`、Claude Code・Codex は各コマンドの既定を使います
+  - **証憑を外部に送信しない**（初期値オン）：オンの間は、この PC かネットワーク内で動く AI（「その他」で `http://localhost:11434/v1` の Ollama など）でしか読み取りません。各社の AI や Claude Code・Codex を使うには設定でオフにします
   - 設定で「証憑を入れたらすぐに読み取る」を選ぶと、ボタンを押さずに読み取ります
   - 大きな写真は長辺 1568px の JPEG に縮めてから送ります。HEIC など API が受け付けない形式も、Qt で開ければ変換します
   - 読み取りの仕組みは `ReceiptReader`（`read(path, accounts)` を持つクラス）として差し替えられます（`src/taxreturn/core/receipt_reader.py`）
