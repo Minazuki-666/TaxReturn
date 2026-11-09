@@ -92,7 +92,7 @@ class AssetsPage(QWidget):
         self.notice.setObjectName("notice")
         nl = QHBoxLayout(self.notice)
         nl.setContentsMargins(18, 12, 12, 12)
-        self.notice_label = label("")
+        self.notice_label = label("", wrap=True)
         self.notice_button = button("台帳に登録", "primary")
         self.notice_button.clicked.connect(self._register_pending)
         nl.addWidget(self.notice_label, 1)
@@ -124,7 +124,7 @@ class AssetsPage(QWidget):
         el.addStretch(1)
         for w in (label("🖥️"), label("この年に償却する固定資産はありません", "sectionTitle"),
                   label("10万円以上のパソコンや備品を買ったら、取引で科目「固定資産の購入」を選び、"
-                        "ここで台帳に登録します。", "muted")):
+                        "ここで台帳に登録します。", "muted", wrap=True)):
             w.setAlignment(Qt.AlignCenter)
             el.addWidget(w)
         el.itemAt(1).widget().setStyleSheet("font-size: 36px;")

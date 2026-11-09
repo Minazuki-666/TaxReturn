@@ -30,9 +30,9 @@ from taxreturn.core.export import return_to_html, write_return_csv
 from taxreturn.core.ledger import Ledger, LedgerError, SalarySlip, is_evidence_suffix
 from taxreturn.ui.statement_page import _table, _yen_spin, html_to_pdf
 from taxreturn.ui.transaction_dialog import EVIDENCE_FILTER
-from taxreturn.ui.widgets import Card, DropZone, Segment, button, label, repolish, yen
-
+from taxreturn.ui.widgets import AmountLabel, Card, Segment, button, label, repolish, yen
 ReaderFactory = Callable[[], "receipt_reader.ReceiptReader | None"]
+
 
 INCOME_TYPE_HELP = {
     IncomeType.MISC_OTHER: "研究奨励費（JST SPRING・大学のフェローシップなど）は、JST・大学の案内で雑所得とされています。"
@@ -268,7 +268,7 @@ class FieldLine(QFrame):
         no.setFixedWidth(28)
         no.setAlignment(Qt.AlignCenter)
         name = label(f.label)
-        value = label(yen(f.amount))
+        value = AmountLabel(f.amount)
         value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         if f.total:
             name.setStyleSheet("font-weight: 700;")
