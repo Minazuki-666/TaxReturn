@@ -27,7 +27,7 @@ from typing import Callable, Protocol
 from taxreturn.core.accounts import Category, Kind
 from taxreturn.core.ledger import Account
 
-DEFAULT_MODEL = "claude-opus-5-5"
+DEFAULT_MODEL = "claude-sonnet-5-5"  # 2026-11 の比較で正答率・速さ・費用の釣り合いが最もよかった
 # サーバー側のフォールバック（fallbacks: "default"）を受け付けるモデル
 FALLBACK_MODELS = frozenset({"claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"})
 IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
@@ -114,8 +114,8 @@ class Provider:
 
 PROVIDERS: dict[str, Provider] = {p.id: p for p in (
     Provider("anthropic", "Anthropic（Claude）", DEFAULT_MODEL, (
-        ("claude-opus-5-5", "Claude Opus 5.5（精度重視）"),
-        ("claude-sonnet-5-5", "Claude Sonnet 5.5（速さと費用のバランス）"),
+        ("claude-sonnet-5-5", "Claude Sonnet 5.5（精度・速さ・費用のバランス）"),
+        ("claude-opus-5-5", "Claude Opus 5.5（最上位）"),
         ("claude-haiku-5-5", "Claude Haiku 5.5（最も安い）"),
     ), env="ANTHROPIC_API_KEY", key_hint="sk-ant-…", key_page="https://console.anthropic.com"),
     Provider("openai", "OpenAI（ChatGPT）", "gpt-6-astra", (
