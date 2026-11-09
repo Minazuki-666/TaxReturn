@@ -71,7 +71,7 @@ def smoke_test() -> list[str]:
 
     # 証憑の画像形式（Qt の imageformats プラグイン）
     formats = {bytes(f).decode() for f in QImageReader.supportedImageFormats()}
-    for fmt in ("jpeg", "png", "webp"):
+    for fmt in ("jpeg", "png", "webp", "svg"):  # svg は画面の ▼・✓ の印
         if fmt not in formats:
             problems.append(f"画像形式 {fmt} を読めません（Qt のプラグイン不足）")
     image = QImage(64, 64, QImage.Format_RGB32)
