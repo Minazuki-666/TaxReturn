@@ -5,7 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from PySide6.QtCore import QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath
+from PySide6.QtGui import QColor, QCursor, QFont, QGuiApplication, QPainter, QPainterPath
 from PySide6.QtWidgets import (
     QButtonGroup,
     QFrame,
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QStyle,
     QStyledItemDelegate,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -32,11 +33,39 @@ def button(text: str, variant: str | None = None, *, tooltip: str = "") -> QPush
     return b
 
 
-def label(text: str = "", name: str | None = None) -> QLabel:
+def label(text: str = "", name: str | None = None, *, wrap: bool = False) -> QLabel:
+    """ラベルを作る。wrap=True なら幅に合わせて折り返す（長い説明文がはみ出さないように）。"""
     lb = QLabel(text)
     if name:
         lb.setObjectName(name)
+    if wrap:
+        lb.setWordWrap(True)
     return lb
+
+
+def copy_amount(v: int, anchor: QWidget | None = None) -> str:
+    """金額をカンマ・¥なしの数字でクリップボードに入れ、「コピーしました」と短く出す。"""
+    text = str(v)
+    QGuiApplication.clipboard().setText(text)
+    QToolTip.showText(QCursor.pos(), f"コピーしました：{text}", anchor, msecShowTime=1200)
+    return text
+
+
+class AmountLabel(QLabel):
+    """記入値の金額。クリックで数字だけをコピーし、ドラッグでテキストとして選ぶこともできる。"""
+
+    def __init__(self, amount: int):
+        super().__init__(yen(amount))
+        self.amount = amount
+        self.setTextInteractionFlags(Qt.TextSelectableByMouse)
+        self.setCursor(Qt.PointingHandCursor)
+        self.setToolTip("クリックでコピー（カンマ・¥なし）")
+
+    def mouseReleaseEvent(self, e):  # noqa: N802
+        super().mouseReleaseEvent(e)
+        # ドラッグで選んだときは選択を優先し、ただのクリックならコピーする
+        if e.button() == Qt.LeftButton and not self.hasSelectedText():
+            copy_amount(self.amount, self)
 
 
 def add_shadow(w: QWidget) -> None:
@@ -228,6 +257,20 @@ class DropZone(QFrame):
         repolish(self)
         self.file_dropped.emit(Path(e.mimeData().urls()[0].toLocalFile()))
         e.acceptProposedAction()
+
+
+def empty_state(icon: str, title: str, text: str, *, wrap: bool = False) -> QWidget:
+    """一覧が空のときに出す案内（大きな絵文字・見出し・説明を中央に）。"""
+    w = QWidget()
+    lay = QVBoxLayout(w)
+    lay.addStretch(1)
+    icon_label = label(icon)
+    icon_label.setStyleSheet("font-size: 36px;")
+    for lb in (icon_label, label(title, "sectionTitle"), label(text, "muted", wrap=wrap)):
+        lb.setAlignment(Qt.AlignCenter)
+        lay.addWidget(lb)
+    lay.addStretch(1)
+    return w
 
 
 def styled_table(row_height: int = 44):

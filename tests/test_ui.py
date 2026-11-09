@@ -29,7 +29,7 @@ def fill(dlg, *, account="消耗品費", amount=1100, ratio=100, counterparty="�
     dlg.kind_segment.set_value(Kind.EXPENSE)
     dlg.counterparty_edit.setText(counterparty)
     dlg.total_spin.setValue(amount)
-    set_row(dlg.rows[0], account=account, ratio=ratio)
+    set_row(dlg.lines.rows[0], account=account, ratio=ratio)
 
 
 def test_single_line_follows_total(qtbot, ledger, tmp_path):
@@ -38,9 +38,9 @@ def test_single_line_follows_total(qtbot, ledger, tmp_path):
     dlg = TransactionDialog(ledger)
     qtbot.addWidget(dlg)
     fill(dlg, account="通信費", amount=5000, ratio=60)
-    assert dlg.rows[0].amount_spin.value() == 5000
-    assert dlg.rows[0].amount_spin.isHidden()
-    assert dlg.booked_total_label.text() == "¥3,000"
+    assert dlg.lines.rows[0].amount_spin.value() == 5000
+    assert dlg.lines.rows[0].amount_spin.isHidden()
+    assert dlg.lines.booked_total_label.text() == "¥3,000"
     dlg.set_evidence_file(receipt)
     dlg._save()
     tx = ledger.transaction(dlg.saved_id)
@@ -52,11 +52,11 @@ def test_split_multi_item_receipt(qtbot, ledger):
     dlg = TransactionDialog(ledger)
     qtbot.addWidget(dlg)
     fill(dlg, amount=8427, counterparty="Amazon")
-    set_row(dlg.rows[0], description="プロテインシェイカー", amount=840)
-    second = dlg.add_line()
+    set_row(dlg.lines.rows[0], description="プロテインシェイカー", amount=840)
+    second = dlg.lines.add_line()
     assert second.amount_spin.value() == 8427 - 840  # 残りが入る
     set_row(second, description="ワイヤレスイヤホン", ratio=50)
-    assert "合計と一致" in dlg.status_label.text()
+    assert "合計と一致" in dlg.lines.status_label.text()
     dlg._save()
     tx = ledger.transaction(dlg.saved_id)
     assert tx.total == 8427
@@ -70,10 +70,10 @@ def test_mismatch_blocks_save(qtbot, ledger, monkeypatch):
     dlg = TransactionDialog(ledger)
     qtbot.addWidget(dlg)
     fill(dlg, amount=1000)
-    set_row(dlg.rows[0], amount=600)
-    row = dlg.add_line()
+    set_row(dlg.lines.rows[0], amount=600)
+    row = dlg.lines.add_line()
     row.amount_spin.setValue(300)
-    assert "不足 ¥100" in dlg.status_label.text()
+    assert "不足 ¥100" in dlg.lines.status_label.text()
     dlg._save()
     assert warnings and "一致しません" in warnings[0]
     assert ledger.transactions(2026) == []
@@ -83,30 +83,30 @@ def test_remove_line_returns_to_single(qtbot, ledger):
     dlg = TransactionDialog(ledger)
     qtbot.addWidget(dlg)
     fill(dlg, amount=1000)
-    row = dlg.add_line()
-    dlg.remove_line(row)
-    assert len(dlg.rows) == 1
-    assert dlg.rows[0].amount_spin.value() == 1000
+    row = dlg.lines.add_line()
+    dlg.lines.remove_line(row)
+    assert len(dlg.lines.rows) == 1
+    assert dlg.lines.rows[0].amount_spin.value() == 1000
 
 
 def test_edit_loads_lines(qtbot, ledger):
     dlg = TransactionDialog(ledger)
     qtbot.addWidget(dlg)
     fill(dlg, amount=1000)
-    set_row(dlg.rows[0], amount=400)
-    set_row(dlg.add_line(), account="荷造運賃", description="送料")
+    set_row(dlg.lines.rows[0], amount=400)
+    set_row(dlg.lines.add_line(), account="荷造運賃", description="送料")
     dlg._save()
     edit = TransactionDialog(ledger, ledger.transaction(dlg.saved_id))
     qtbot.addWidget(edit)
-    assert [r.amount_spin.value() for r in edit.rows] == [400, 600]
-    assert edit.rows[1].account_combo.currentText() == "荷造運賃"
+    assert [r.amount_spin.value() for r in edit.lines.rows] == [400, 600]
+    assert edit.lines.rows[1].account_combo.currentText() == "荷造運賃"
     assert edit.total_spin.value() == 1000
 
 
 def test_depreciation_not_offered(qtbot, ledger):
     dlg = TransactionDialog(ledger)
     qtbot.addWidget(dlg)
-    combo = dlg.rows[0].account_combo
+    combo = dlg.lines.rows[0].account_combo
     names = [combo.itemText(i) for i in range(combo.count())]
     assert "減価償却費" not in names and "消耗品費" in names
     dlg.kind_segment.set_value(Kind.INCOME)
@@ -123,7 +123,7 @@ def test_business_year_offers_business_accounts(qtbot, ledger):
     ledger.set_income_type(date.today().year, IncomeType.BUSINESS)
     dlg = TransactionDialog(ledger)
     qtbot.addWidget(dlg)
-    combo = dlg.rows[0].account_combo
+    combo = dlg.lines.rows[0].account_combo
     names = [combo.itemText(i) for i in range(combo.count())]
     assert "仕入金額" in names and "給料賃金" in names
 
@@ -157,26 +157,26 @@ def test_main_window_lists_and_summarises(qtbot, ledger):
     win = MainWindow(ledger)
     qtbot.addWidget(win)
     win.year_combo.setCurrentIndex(win.year_combo.findData(2026))
-    assert win.model.rowCount() == 1
-    assert win.expense_card.value.text() == "¥1,100"
-    assert win.evidence_card.value.text() == "0 / 1 件"
-    assert "未添付が 1 件" in win.evidence_card.hint.text()
+    assert win.transactions_page.model.rowCount() == 1
+    assert win.transactions_page.expense_card.value.text() == "¥1,100"
+    assert win.transactions_page.evidence_card.value.text() == "0 / 1 件"
+    assert "未添付が 1 件" in win.transactions_page.evidence_card.hint.text()
 
 
 def test_main_window_shows_multi_line(qtbot, ledger):
     dlg = TransactionDialog(ledger)
     qtbot.addWidget(dlg)
     fill(dlg, amount=1000, counterparty="Amazon")
-    set_row(dlg.rows[0], description="シェイカー", amount=400)
-    set_row(dlg.add_line(), account="荷造運賃", description="送料")
+    set_row(dlg.lines.rows[0], description="シェイカー", amount=400)
+    set_row(dlg.lines.add_line(), account="荷造運賃", description="送料")
     dlg._save()
     win = MainWindow(ledger)
     qtbot.addWidget(win)
     win.year_combo.setCurrentIndex(win.year_combo.findData(2026))
-    assert win.proxy.index(0, 2).data() == "消耗品費 ほか1科目"
-    assert win.proxy.index(0, 3).data().startswith("［2品目］")
-    win.search.setText("送料")
-    assert win.proxy.rowCount() == 1
+    assert win.transactions_page.proxy.index(0, 2).data() == "消耗品費 ほか1科目"
+    assert win.transactions_page.proxy.index(0, 3).data().startswith("［2品目］")
+    win.transactions_page.search.setText("送料")
+    assert win.transactions_page.proxy.rowCount() == 1
 
 
 def test_search_and_kind_filter(qtbot, ledger):
@@ -184,25 +184,25 @@ def test_search_and_kind_filter(qtbot, ledger):
         dlg = TransactionDialog(ledger)
         qtbot.addWidget(dlg)
         fill(dlg, account=account)
-        dlg.rows[0].description_edit.setText(desc)
+        dlg.lines.rows[0].description_edit.setText(desc)
         dlg._save()
     win = MainWindow(ledger)
     qtbot.addWidget(win)
     win.year_combo.setCurrentIndex(win.year_combo.findData(2026))
-    assert win.proxy.rowCount() == 2
-    win.search.setText("携帯")
-    assert win.proxy.rowCount() == 1
-    assert win.proxy.index(0, 2).data() == "通信費"
-    win.search.setText("")
-    win.kind_segment.set_value(Kind.INCOME)
-    assert win.proxy.rowCount() == 0
-    assert win.stack.currentWidget() is win.no_match
+    assert win.transactions_page.proxy.rowCount() == 2
+    win.transactions_page.search.setText("携帯")
+    assert win.transactions_page.proxy.rowCount() == 1
+    assert win.transactions_page.proxy.index(0, 2).data() == "通信費"
+    win.transactions_page.search.setText("")
+    win.transactions_page.kind_segment.set_value(Kind.INCOME)
+    assert win.transactions_page.proxy.rowCount() == 0
+    assert win.transactions_page.stack.currentWidget() is win.transactions_page.no_match
 
 
 def test_empty_state(qtbot, ledger):
     win = MainWindow(ledger)
     qtbot.addWidget(win)
-    assert win.stack.currentWidget() is win.empty
+    assert win.transactions_page.stack.currentWidget() is win.transactions_page.empty
 
 
 def test_theme_applies(qtbot):

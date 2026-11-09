@@ -236,10 +236,10 @@ def test_migrates_v1_database(tmp_path):
     """ステップ1初版（明細なし）のデータを開くと、明細1行の取引に変換される。"""
     import sqlite3
 
-    from taxreturn.core import ledger as mod
+    from taxreturn.core import schema as mod
 
     conn = sqlite3.connect(tmp_path / "ledger.sqlite3")
-    conn.executescript(mod._SCHEMA_V1)
+    conn.executescript(mod.SCHEMA_V1)
     conn.execute(
         "INSERT INTO accounts (code, name, category, auto_only, is_system, sort_order)"
         " VALUES ('supplies', '消耗品費', 'expense', 0, 1, 10)"
@@ -265,7 +265,7 @@ def test_migrates_v1_database(tmp_path):
     ]
     assert tx.evidence is not None and tx.evidence.sha256 == "abc"
     assert lg.conn.execute("PRAGMA foreign_key_check").fetchall() == []
-    assert lg.conn.execute("PRAGMA user_version").fetchone()[0] == 5
+    assert lg.conn.execute("PRAGMA user_version").fetchone()[0] == 6
     assert "固定資産の購入" in [a.name for a in lg.accounts()]
     lg.close()
 

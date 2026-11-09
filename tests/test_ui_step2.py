@@ -56,12 +56,12 @@ def test_asset_dialog_class_hint(qtbot, ledger):
 def test_transaction_dialog_asset_hint(qtbot, ledger):
     dlg = TransactionDialog(ledger)
     qtbot.addWidget(dlg)
-    row = dlg.rows[0]
+    row = dlg.lines.rows[0]
     row.account_combo.setCurrentIndex(row.account_combo.findText("固定資産の購入"))
     dlg.total_spin.setValue(50_000)
-    assert "10万円未満" in dlg.asset_hint.text()
+    assert "10万円未満" in dlg.lines.asset_hint.text()
     dlg.total_spin.setValue(250_000)
-    assert "固定資産台帳" in dlg.asset_hint.text()
+    assert "固定資産台帳" in dlg.lines.asset_hint.text()
 
 
 def test_pages_and_breakdown(qtbot, ledger):
@@ -73,8 +73,8 @@ def test_pages_and_breakdown(qtbot, ledger):
     win = MainWindow(ledger)
     qtbot.addWidget(win)
     win.year_combo.setCurrentIndex(win.year_combo.findData(2026))
-    assert win.expense_card.value.text() == "¥20,000"
-    assert "減価償却費 ¥15,625" in win.expense_card.hint.text()
+    assert win.transactions_page.expense_card.value.text() == "¥20,000"
+    assert "減価償却費 ¥15,625" in win.transactions_page.expense_card.hint.text()
 
     win.set_page(win.PAGE_ASSETS)
     assert win.title.text() == "固定資産"

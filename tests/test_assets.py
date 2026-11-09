@@ -119,11 +119,11 @@ def test_deleting_purchase_keeps_asset(ledger):
 def test_migrates_v2_database(tmp_path):
     import sqlite3
 
-    from taxreturn.core import ledger as mod
+    from taxreturn.core import schema as mod
 
     conn = sqlite3.connect(tmp_path / "ledger.sqlite3")
-    conn.executescript(mod._SCHEMA_V1)
-    conn.executescript(mod._MIGRATE_V1_TO_V2)
+    conn.executescript(mod.SCHEMA_V1)
+    conn.executescript(mod.MIGRATE_V1_TO_V2)
     conn.execute(
         "INSERT INTO accounts (code, name, category, auto_only, is_system, sort_order)"
         " VALUES ('supplies', '消耗品費', 'expense', 0, 1, 10)"

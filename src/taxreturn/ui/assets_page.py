@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, Qt, Signal
 from PySide6.QtWidgets import QHBoxLayout, QHeaderView, QMessageBox, QStackedWidget, QVBoxLayout, QWidget
 
 from taxreturn.core.depreciation import Method, YearRow
 from taxreturn.core.ledger import FixedAsset, Ledger
 from taxreturn.ui.asset_dialog import AssetDialog
-from taxreturn.ui.widgets import Card, StatCard, button, label, styled_table, yen
+from taxreturn.ui.widgets import Card, StatCard, button, empty_state, label, styled_table, yen
 
 COLUMNS = ("名称", "取得日", "取得価額", "償却方法", "耐用年数", "月数",
            "本年の償却費", "事業割合", "必要経費算入額", "期末残高")
@@ -74,6 +74,13 @@ class AssetTableModel(QAbstractTableModel):
 
 
 class AssetsPage(QWidget):
+    """固定資産台帳。登録・編集・削除のあとは changed で知らせ、画面全体の更新は呼び出し側が行う。"""
+
+    add_label: str | None = "＋  資産を登録"
+    exportable = False
+
+    changed = Signal()
+
     def __init__(self, ledger: Ledger, parent: QWidget | None = None):
         super().__init__(parent)
         self.ledger = ledger
@@ -92,7 +99,7 @@ class AssetsPage(QWidget):
         self.notice.setObjectName("notice")
         nl = QHBoxLayout(self.notice)
         nl.setContentsMargins(18, 12, 12, 12)
-        self.notice_label = label("")
+        self.notice_label = label("", wrap=True)
         self.notice_button = button("台帳に登録", "primary")
         self.notice_button.clicked.connect(self._register_pending)
         nl.addWidget(self.notice_label, 1)
@@ -119,16 +126,9 @@ class AssetsPage(QWidget):
         self.table.doubleClicked.connect(lambda _: self.edit_selected())
         self.table.selectionModel().selectionChanged.connect(lambda *_: self._update_actions())
 
-        self.empty = QWidget()
-        el = QVBoxLayout(self.empty)
-        el.addStretch(1)
-        for w in (label("🖥️"), label("この年に償却する固定資産はありません", "sectionTitle"),
-                  label("10万円以上のパソコンや備品を買ったら、取引で科目「固定資産の購入」を選び、"
-                        "ここで台帳に登録します。", "muted")):
-            w.setAlignment(Qt.AlignCenter)
-            el.addWidget(w)
-        el.itemAt(1).widget().setStyleSheet("font-size: 36px;")
-        el.addStretch(1)
+        self.empty = empty_state("🖥️", "この年に償却する固定資産はありません",
+                                 "10万円以上のパソコンや備品を買ったら、取引で科目「固定資産の購入」を選び、"
+                                 "ここで台帳に登録します。", wrap=True)
 
         self.stack = QStackedWidget()
         self.stack.addWidget(self.table)
@@ -171,6 +171,9 @@ class AssetsPage(QWidget):
             )
         self._update_actions()
 
+    def subtitle(self, year: int) -> str:
+        return f"{year}年分の減価償却 ・ {self.model.rowCount()} 件"
+
     def selected(self) -> FixedAsset | None:
         rows = self.table.selectionModel().selectedRows()
         return rows[0].data(Qt.UserRole) if rows else None
@@ -183,7 +186,7 @@ class AssetsPage(QWidget):
     def add(self, purchase_tx_id: int | None = None) -> None:
         dlg = AssetDialog(self.ledger, parent=self, purchase_tx_id=purchase_tx_id)
         if dlg.exec():
-            self.window().refresh_all()
+            self.changed.emit()
 
     def _register_pending(self) -> None:
         pending = self.ledger.asset_purchases()
@@ -196,7 +199,7 @@ class AssetsPage(QWidget):
             return
         dlg = AssetDialog(self.ledger, a, parent=self)
         if dlg.exec():
-            self.window().refresh_all()
+            self.changed.emit()
 
     def delete_selected(self) -> None:
         a = self.selected()
@@ -207,4 +210,4 @@ class AssetsPage(QWidget):
                 != QMessageBox.Yes:
             return
         self.ledger.delete_asset(a.id)
-        self.window().refresh_all()
+        self.changed.emit()

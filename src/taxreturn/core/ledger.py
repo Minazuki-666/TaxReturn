@@ -19,415 +19,46 @@ Amazon の注文のように1枚の領収書に複数の品目が載っている
 証憑と取引の 1:1 は DB の制約で保証する。
 - evidences.transaction_id に UNIQUE 制約 → 1つの取引に証憑は最大1件
 - evidences.sha256 に UNIQUE 制約 → 同じファイルを2つの取引に紐づけられない
+
+関連するモジュール：
+- schema.py          … 表の定義と、古い版のデータベースの移行
+- models.py          … 取引・明細・科目などのデータの型（ここからも import できる）
+- evidence_files.py  … 証憑ファイルの種類・ハッシュ・保存名（ここからも import できる）
 """
 
 from __future__ import annotations
 
-import hashlib
-import re
 import shutil
 import sqlite3
-from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
 from taxreturn.core import depreciation as dep
-from taxreturn.core.accounts import (
-    BUSINESS_ONLY,
-    DEFAULT_ACCOUNTS,
-    RESEARCH_ACCOUNTS,
-    RESEARCH_CODES,
-    Category,
-    IncomeType,
-    Kind,
+from taxreturn.core.accounts import BUSINESS_ONLY, Category, IncomeType, Kind
+from taxreturn.core.evidence_files import (  # noqa: F401  (ここから import している所のために再エクスポート)
+    EVIDENCE_SUFFIXES,
+    evidence_filename,
+    file_sha256,
+    is_evidence_suffix,
 )
-
-SCHEMA_VERSION = 5
-
-_SCHEMA_V1 = """
-CREATE TABLE accounts (
-    id          INTEGER PRIMARY KEY,
-    code        TEXT    NOT NULL UNIQUE,
-    name        TEXT    NOT NULL UNIQUE,
-    category    TEXT    NOT NULL CHECK (category IN ('income', 'cost', 'expense')),
-    auto_only   INTEGER NOT NULL DEFAULT 0,
-    is_system   INTEGER NOT NULL DEFAULT 0,
-    sort_order  REAL    NOT NULL
-);
-
-CREATE TABLE transactions (
-    id              INTEGER PRIMARY KEY,
-    tx_date         TEXT    NOT NULL,
-    year            INTEGER NOT NULL,
-    kind            TEXT    NOT NULL CHECK (kind IN ('income', 'expense')),
-    account_id      INTEGER NOT NULL REFERENCES accounts(id),
-    description     TEXT    NOT NULL DEFAULT '',
-    counterparty    TEXT    NOT NULL DEFAULT '',
-    amount          INTEGER NOT NULL CHECK (amount > 0),
-    business_ratio  INTEGER NOT NULL DEFAULT 100 CHECK (business_ratio BETWEEN 0 AND 100),
-    memo            TEXT    NOT NULL DEFAULT '',
-    created_at      TEXT    NOT NULL,
-    updated_at      TEXT    NOT NULL,
-    CHECK (year = CAST(substr(tx_date, 1, 4) AS INTEGER))
-);
-CREATE INDEX idx_transactions_year ON transactions(year, tx_date);
-
-CREATE TABLE evidences (
-    id              INTEGER PRIMARY KEY,
-    transaction_id  INTEGER NOT NULL UNIQUE REFERENCES transactions(id) ON DELETE RESTRICT,
-    sha256          TEXT    NOT NULL UNIQUE,
-    stored_path     TEXT    NOT NULL,
-    original_name   TEXT    NOT NULL,
-    size            INTEGER NOT NULL,
-    added_at        TEXT    NOT NULL
-);
-"""
-
-# v2: 1取引に複数の明細を持てるようにする（1枚の領収書に複数品目があるケース）
-_MIGRATE_V1_TO_V2 = """
-CREATE TABLE transactions_v2 (
-    id              INTEGER PRIMARY KEY,
-    tx_date         TEXT    NOT NULL,              -- YYYY-MM-DD
-    year            INTEGER NOT NULL,              -- 年分（tx_date の年）
-    kind            TEXT    NOT NULL CHECK (kind IN ('income', 'expense')),
-    counterparty    TEXT    NOT NULL DEFAULT '',   -- 取引先
-    total           INTEGER NOT NULL CHECK (total > 0),  -- 証憑の合計額（円・税込）
-    memo            TEXT    NOT NULL DEFAULT '',
-    created_at      TEXT    NOT NULL,
-    updated_at      TEXT    NOT NULL,
-    CHECK (year = CAST(substr(tx_date, 1, 4) AS INTEGER))
-);
-INSERT INTO transactions_v2 (id, tx_date, year, kind, counterparty, total, memo, created_at, updated_at)
-    SELECT id, tx_date, year, kind, counterparty, amount, memo, created_at, updated_at FROM transactions;
-
-CREATE TABLE transaction_lines (
-    id              INTEGER PRIMARY KEY,
-    transaction_id  INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
-    line_no         INTEGER NOT NULL,
-    account_id      INTEGER NOT NULL REFERENCES accounts(id),
-    description     TEXT    NOT NULL DEFAULT '',   -- 摘要
-    amount          INTEGER NOT NULL CHECK (amount > 0),  -- 金額（円・税込）
-    business_ratio  INTEGER NOT NULL DEFAULT 100
-                    CHECK (business_ratio BETWEEN 0 AND 100), -- 事業割合（家事按分, %）
-    UNIQUE (transaction_id, line_no)
-);
-INSERT INTO transaction_lines (transaction_id, line_no, account_id, description, amount, business_ratio)
-    SELECT id, 1, account_id, description, amount, business_ratio FROM transactions;
-
-DROP INDEX idx_transactions_year;
-DROP TABLE transactions;
-ALTER TABLE transactions_v2 RENAME TO transactions;
-CREATE INDEX idx_transactions_year ON transactions(year, tx_date);
-CREATE INDEX idx_lines_tx ON transaction_lines(transaction_id);
-"""
-
-
-# v3: 固定資産台帳。科目に「資産」区分（固定資産の購入）を足すため accounts も作り直す
-_MIGRATE_V2_TO_V3 = """
-CREATE TABLE accounts_v3 (
-    id          INTEGER PRIMARY KEY,
-    code        TEXT    NOT NULL UNIQUE,
-    name        TEXT    NOT NULL UNIQUE,
-    category    TEXT    NOT NULL CHECK (category IN ('income', 'cost', 'expense', 'asset')),
-    auto_only   INTEGER NOT NULL DEFAULT 0,
-    is_system   INTEGER NOT NULL DEFAULT 0,
-    sort_order  REAL    NOT NULL
-);
-INSERT INTO accounts_v3 SELECT id, code, name, category, auto_only, is_system, sort_order FROM accounts;
-DROP TABLE accounts;
-ALTER TABLE accounts_v3 RENAME TO accounts;
-INSERT OR IGNORE INTO accounts (code, name, category, auto_only, is_system, sort_order)
-    VALUES ('fixed_asset', '固定資産の購入', 'asset', 0, 1, 10000);
-
-CREATE TABLE fixed_assets (
-    id              INTEGER PRIMARY KEY,
-    name            TEXT    NOT NULL,                 -- 減価償却資産の名称
-    quantity        TEXT    NOT NULL DEFAULT '',      -- 面積又は数量
-    acquired_date   TEXT    NOT NULL,                 -- 取得年月日
-    start_date      TEXT    NOT NULL,                 -- 事業に使い始めた日
-    cost            INTEGER NOT NULL CHECK (cost > 0),-- 取得価額
-    method          TEXT    NOT NULL CHECK (method IN ('straight', 'lump3')),
-    useful_life     INTEGER CHECK (useful_life IS NULL OR useful_life >= 2),
-    business_ratio  INTEGER NOT NULL DEFAULT 100 CHECK (business_ratio BETWEEN 0 AND 100),
-    disposed_date   TEXT,                             -- 売却・除却した日
-    transaction_id  INTEGER REFERENCES transactions(id) ON DELETE SET NULL,  -- 購入した取引
-    memo            TEXT    NOT NULL DEFAULT '',
-    created_at      TEXT    NOT NULL,
-    updated_at      TEXT    NOT NULL,
-    CHECK (start_date >= acquired_date)
-);
-CREATE INDEX idx_assets_tx ON fixed_assets(transaction_id);
-"""
-
-
-# v4: 年ごとに手で入れる値（棚卸高・専従者控除）
-_MIGRATE_V3_TO_V4 = """
-CREATE TABLE year_settings (
-    year                INTEGER PRIMARY KEY,
-    opening_inventory   INTEGER NOT NULL DEFAULT 0 CHECK (opening_inventory >= 0),  -- 期首商品棚卸高
-    closing_inventory   INTEGER NOT NULL DEFAULT 0 CHECK (closing_inventory >= 0),  -- 期末商品棚卸高
-    family_deduction    INTEGER NOT NULL DEFAULT 0 CHECK (family_deduction >= 0),   -- 専従者控除
-    updated_at          TEXT    NOT NULL
-);
-"""
-
-
-# v5: 研究奨励費を受ける人向け。年分ごとの所得区分、源泉徴収票（給与）、研究向けの科目
-_MIGRATE_V4_TO_V5 = """
-ALTER TABLE year_settings ADD COLUMN income_type TEXT NOT NULL DEFAULT 'misc_other'
-    CHECK (income_type IN ('business', 'misc_business', 'misc_other'));
-CREATE TABLE salary_slips (
-    id                INTEGER PRIMARY KEY,
-    year              INTEGER NOT NULL,
-    payer             TEXT    NOT NULL,                                      -- 支払者
-    payment           INTEGER NOT NULL CHECK (payment >= 0),                 -- 支払金額
-    withholding       INTEGER NOT NULL DEFAULT 0 CHECK (withholding >= 0),   -- 源泉徴収税額
-    social_insurance  INTEGER NOT NULL DEFAULT 0 CHECK (social_insurance >= 0),  -- 社会保険料等の金額
-    memo              TEXT    NOT NULL DEFAULT '',
-    created_at        TEXT    NOT NULL,
-    updated_at        TEXT    NOT NULL
-);
-CREATE INDEX idx_salary_year ON salary_slips(year);
-"""
-
-DEFAULT_INCOME_TYPE = IncomeType.MISC_OTHER
-
-
-@dataclass
-class YearSettings:
-    """年ごとに手で入れる値。"""
-
-    year: int
-    opening_inventory: int = 0
-    closing_inventory: int = 0
-    family_deduction: int = 0
-    income_type: IncomeType = DEFAULT_INCOME_TYPE
-
-
-@dataclass(frozen=True)
-class SalarySlip:
-    """給与所得の源泉徴収票1枚（TA・RA・アルバイトなど、勤務先ごと）。"""
-
-    id: int | None
-    year: int
-    payer: str
-    payment: int  # 支払金額
-    withholding: int = 0  # 源泉徴収税額
-    social_insurance: int = 0  # 社会保険料等の金額
-    memo: str = ""
-
-
-class LedgerError(Exception):
-    """利用者に見せてよい入力エラー。"""
-
-
-@dataclass(frozen=True)
-class Account:
-    id: int
-    code: str
-    name: str
-    category: Category
-    auto_only: bool
-    is_system: bool
-
-
-@dataclass(frozen=True)
-class Evidence:
-    id: int
-    transaction_id: int
-    sha256: str
-    stored_path: str
-    original_name: str
-    size: int
-    added_at: str
-
-
-@dataclass
-class LineDraft:
-    """保存前の明細1行。"""
-
-    account_id: int
-    amount: int
-    description: str = ""
-    business_ratio: int = 100
-
-
-@dataclass
-class TransactionDraft:
-    """入力画面から渡される、保存前の取引。
-
-    total を省略すると明細の合計を証憑の合計とみなす。
-    """
-
-    tx_date: date
-    kind: Kind
-    lines: list[LineDraft]
-    counterparty: str = ""
-    memo: str = ""
-    total: int | None = None
-
-    @classmethod
-    def single(cls, tx_date: date, kind: Kind, account_id: int, amount: int, *,
-               description: str = "", counterparty: str = "", business_ratio: int = 100,
-               memo: str = "") -> "TransactionDraft":
-        """明細が1行だけの取引（レシート1枚に1品目）を作る。"""
-        return cls(tx_date, kind, [LineDraft(account_id, amount, description, business_ratio)],
-                   counterparty=counterparty, memo=memo)
-
-    def resolved_total(self) -> int:
-        return self.total if self.total is not None else sum(ln.amount for ln in self.lines)
-
-
-@dataclass(frozen=True)
-class Line:
-    id: int
-    line_no: int
-    account: Account
-    description: str
-    amount: int
-    business_ratio: int
-
-    @property
-    def booked_amount(self) -> int:
-        """収支内訳書に計上する金額（金額 × 事業割合、1円未満切り捨て）。"""
-        return booked_amount(self.amount, self.business_ratio)
-
-
-@dataclass(frozen=True)
-class Transaction:
-    id: int
-    tx_date: date
-    kind: Kind
-    counterparty: str
-    total: int
-    memo: str
-    lines: tuple[Line, ...]
-    evidence: Evidence | None = field(default=None)
-
-    @property
-    def booked_amount(self) -> int:
-        """収支に計上する額。固定資産の購入は減価償却で経費にするので含めない。"""
-        return sum(ln.booked_amount for ln in self.lines if ln.account.category is not Category.ASSET)
-
-    @property
-    def asset_amount(self) -> int:
-        """固定資産の購入額（固定資産台帳で償却する分）。"""
-        return sum(ln.amount for ln in self.lines if ln.account.category is Category.ASSET)
-
-    @property
-    def description(self) -> str:
-        """一覧表示用：明細の摘要をつないだもの。"""
-        return " ／ ".join(ln.description for ln in self.lines if ln.description)
-
-    @property
-    def account_label(self) -> str:
-        """一覧表示用：科目が1つならその名前、複数なら「〇〇 ほか」。"""
-        names = list(dict.fromkeys(ln.account.name for ln in self.lines))
-        return names[0] if len(names) == 1 else f"{names[0]} ほか{len(names) - 1}科目"
-
-
-@dataclass
-class AssetDraft:
-    """保存前の固定資産。"""
-
-    name: str
-    acquired_date: date
-    cost: int
-    method: dep.Method
-    useful_life: int | None = None
-    start_date: date | None = None  # 省略時は取得日
-    business_ratio: int = 100
-    quantity: str = ""
-    disposed_date: date | None = None
-    transaction_id: int | None = None
-    memo: str = ""
-
-    def spec(self) -> dep.AssetSpec:
-        return dep.AssetSpec(
-            cost=self.cost,
-            start_date=self.start_date or self.acquired_date,
-            method=self.method,
-            useful_life=self.useful_life if self.method is dep.Method.STRAIGHT else None,
-            business_ratio=self.business_ratio,
-            disposed_date=self.disposed_date,
-        )
-
-
-@dataclass(frozen=True)
-class FixedAsset:
-    id: int
-    name: str
-    quantity: str
-    acquired_date: date
-    start_date: date
-    cost: int
-    method: dep.Method
-    useful_life: int | None
-    business_ratio: int
-    disposed_date: date | None
-    transaction_id: int | None
-    memo: str
-
-    def spec(self) -> dep.AssetSpec:
-        return dep.AssetSpec(self.cost, self.start_date, self.method, self.useful_life,
-                             self.business_ratio, self.disposed_date)
-
-    def schedule(self, until_year: int | None = None) -> list[dep.YearRow]:
-        return dep.schedule(self.spec(), until_year)
-
-    def for_year(self, year: int) -> dep.YearRow | None:
-        return dep.for_year(self.spec(), year)
-
-
-@dataclass(frozen=True)
-class BreakdownRow:
-    """科目ごとの集計1行。"""
-
-    account: Account
-    amount: int  # 計上額（事業割合を反映）
-    count: int  # 明細の件数（減価償却費は資産の数）
-    share: float  # 経費合計に占める割合（0〜1）
-
-
-def booked_amount(amount: int, business_ratio: int) -> int:
-    return amount * business_ratio // 100
-
-
-def file_sha256(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for chunk in iter(lambda: f.read(1 << 20), b""):
-            h.update(chunk)
-    return h.hexdigest()
-
-
-# 証憑として取り込めるファイルの種類。実行ファイルなどを取り込むと「証憑を開く」で実行されてしまうため絞る
-EVIDENCE_SUFFIXES = frozenset({".jpg", ".jpeg", ".png", ".gif", ".webp", ".heic", ".heif",
-                               ".tif", ".tiff", ".bmp", ".pdf"})
-
-
-def is_evidence_suffix(path: Path | str) -> bool:
-    return Path(path).suffix.lower() in EVIDENCE_SUFFIXES
-
-
-_UNSAFE = re.compile(r'[\\/:*?"<>|\s]+')
-
-
-def evidence_filename(tx_date: date, counterparty: str, total: int, accounts: list[tuple[str, int]],
-                      suffix: str, number: int = 1) -> str:
-    """証憑の保存名。日付・取引先・金額・科目がひと目でわかるようにする。
-
-    例: 2026-10-13_Amazon_8427円_新聞図書費ほか.pdf
-    accounts は (科目名, 金額) の一覧。金額がいちばん大きい科目を名前に入れ、ほかにもあれば「ほか」を付ける。
-    同じ名前のファイルがあるときは number で _2, _3 … を付ける。
-    電子取引のデータ保存で求められる「日付・金額・取引先で探せること」も満たす。
-    """
-    name = _UNSAFE.sub("", counterparty)[:30] or "取引先なし"
-    names = list(dict.fromkeys(n for n, _ in sorted(accounts, key=lambda a: -a[1])))
-    account = _UNSAFE.sub("", names[0])[:20] + ("ほか" if len(names) > 1 else "") if names else ""
-    parts = [f"{tx_date:%Y-%m-%d}", name, f"{total}円"] + ([account] if account else [])
-    tail = f"_{number}" if number > 1 else ""
-    return "_".join(parts) + tail + suffix.lower()
+from taxreturn.core.models import (  # noqa: F401  (同上)
+    DEFAULT_INCOME_TYPE,
+    Account,
+    AssetDraft,
+    BreakdownRow,
+    Evidence,
+    FixedAsset,
+    LedgerError,
+    Line,
+    LineDraft,
+    SalarySlip,
+    Transaction,
+    TransactionDraft,
+    YearSettings,
+    booked_amount,
+    normalize_payer_ref,
+)
+from taxreturn.core.schema import SCHEMA_VERSION, migrate  # noqa: F401  (SCHEMA_VERSION は再エクスポート)
 
 
 def _now() -> str:
@@ -444,50 +75,12 @@ class Ledger:
         self.data_dir.mkdir(parents=True, exist_ok=True)
         self.conn = sqlite3.connect(self.data_dir / self.DB_NAME)
         self.conn.row_factory = sqlite3.Row
-        self._migrate()
+        migrate(self.conn)
         self.conn.execute("PRAGMA foreign_keys = ON")
         self._accounts_cache: dict[int, Account] | None = None
 
     def close(self) -> None:
         self.conn.close()
-
-    # ------------------------------------------------------------------ schema
-    def _migrate(self) -> None:
-        version = self.conn.execute("PRAGMA user_version").fetchone()[0]
-        if version > SCHEMA_VERSION:
-            raise LedgerError(
-                "このデータは新しいバージョンのソフトで作成されています。ソフトを更新してください。"
-            )
-        if version < 1:
-            with self.conn:
-                self.conn.executescript(_SCHEMA_V1)
-                self.conn.executemany(
-                    "INSERT INTO accounts (code, name, category, auto_only, is_system, sort_order)"
-                    " VALUES (?, ?, ?, ?, 1, ?)",
-                    [
-                        (a.code, a.name, a.category.value, int(a.auto_only), (i + 1) * 10)
-                        for i, a in enumerate(DEFAULT_ACCOUNTS)
-                        if a.category is not Category.ASSET  # v1 の制約にない区分は v3 で足す
-                        and a.code not in RESEARCH_CODES
-                    ],
-                )
-                self.conn.execute("PRAGMA user_version = 1")
-        if version < 2:
-            # テーブルを作り直すため、外部キー検査は止めた状態で行う（呼び出し元で ON にする）
-            self.conn.executescript("BEGIN;" + _MIGRATE_V1_TO_V2 + "PRAGMA user_version = 2; COMMIT;")
-        if version < 3:
-            self.conn.executescript("BEGIN;" + _MIGRATE_V2_TO_V3 + "PRAGMA user_version = 3; COMMIT;")
-        if version < 4:
-            self.conn.executescript("BEGIN;" + _MIGRATE_V3_TO_V4 + "PRAGMA user_version = 4; COMMIT;")
-        if version < 5:
-            seeds = "".join(
-                "INSERT OR IGNORE INTO accounts (code, name, category, auto_only, is_system, sort_order)"
-                f" VALUES ('{a.code}', '{a.name}', '{a.category.value}', 0, 1, {order});"
-                for a, order in RESEARCH_ACCOUNTS
-            )
-            self.conn.executescript(
-                "BEGIN;" + _MIGRATE_V4_TO_V5 + seeds + "PRAGMA user_version = 5; COMMIT;"
-            )
 
     # ---------------------------------------------------------------- accounts
     def accounts(self, kind: Kind | None = None, *, include_auto: bool = True,
@@ -883,14 +476,18 @@ class Ledger:
         rows = self.conn.execute(
             "SELECT * FROM salary_slips WHERE year = ? ORDER BY payment DESC, id", (year,)
         ).fetchall()
-        return [SalarySlip(r["id"], r["year"], r["payer"], r["payment"], r["withholding"],
-                           r["social_insurance"], r["memo"]) for r in rows]
+        return [self._slip(r) for r in rows]
 
     def salary_slip(self, slip_id: int) -> SalarySlip:
-        for_year = self.conn.execute("SELECT year FROM salary_slips WHERE id = ?", (slip_id,)).fetchone()
-        if for_year is None:
+        row = self.conn.execute("SELECT * FROM salary_slips WHERE id = ?", (slip_id,)).fetchone()
+        if row is None:
             raise LedgerError("源泉徴収票が見つかりません。")
-        return next(s for s in self.salary_slips(for_year[0]) if s.id == slip_id)
+        return self._slip(row)
+
+    @staticmethod
+    def _slip(r: sqlite3.Row) -> SalarySlip:
+        return SalarySlip(r["id"], r["year"], r["payer"], r["payment"], r["withholding"],
+                          r["social_insurance"], r["memo"], r["payer_ref"])
 
     @staticmethod
     def _check_slip(s: SalarySlip) -> None:
@@ -902,6 +499,9 @@ class Ledger:
             raise LedgerError("支払金額を入力してください。")
         if s.withholding > s.payment or s.social_insurance > s.payment:
             raise LedgerError("源泉徴収税額・社会保険料等の金額が支払金額を超えています。")
+        ref = normalize_payer_ref(s.payer_ref)
+        if ref.isdigit() and len(ref) != 13:
+            raise LedgerError("法人番号は13桁の数字です。法人番号がわからない場合は、支払者の所在地（住所）を入力してください。")
 
     def add_salary_slip(self, s: SalarySlip) -> int:
         self._check_slip(s)
@@ -909,8 +509,9 @@ class Ledger:
         with self.conn:
             cur = self.conn.execute(
                 "INSERT INTO salary_slips (year, payer, payment, withholding, social_insurance, memo,"
-                " created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                (s.year, s.payer.strip(), s.payment, s.withholding, s.social_insurance, s.memo, now, now),
+                " payer_ref, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (s.year, s.payer.strip(), s.payment, s.withholding, s.social_insurance, s.memo,
+                 normalize_payer_ref(s.payer_ref), now, now),
             )
         return cur.lastrowid
 
@@ -921,9 +522,9 @@ class Ledger:
         with self.conn:
             self.conn.execute(
                 "UPDATE salary_slips SET year = ?, payer = ?, payment = ?, withholding = ?,"
-                " social_insurance = ?, memo = ?, updated_at = ? WHERE id = ?",
+                " social_insurance = ?, memo = ?, payer_ref = ?, updated_at = ? WHERE id = ?",
                 (s.year, s.payer.strip(), s.payment, s.withholding, s.social_insurance, s.memo,
-                 _now(), s.id),
+                 normalize_payer_ref(s.payer_ref), _now(), s.id),
             )
 
     def delete_salary_slip(self, slip_id: int) -> None:
@@ -1083,9 +684,9 @@ class Ledger:
                 amounts[ln.account.id] = amounts.get(ln.account.id, 0) + ln.booked_amount
                 counts[ln.account.id] = counts.get(ln.account.id, 0) + 1
         if kind is Kind.EXPENSE:
-            depr = [a for a in self.assets() if a.for_year(year) is not None]
+            depr = [row for a in self.assets() if (row := a.for_year(year)) is not None]
             dep_account = next(a for a in self.accounts() if a.code == "depreciation")
-            total_dep = sum(a.for_year(year).expensed for a in depr)
+            total_dep = sum(row.expensed for row in depr)
             if total_dep:
                 amounts[dep_account.id] = total_dep
                 counts[dep_account.id] = len(depr)

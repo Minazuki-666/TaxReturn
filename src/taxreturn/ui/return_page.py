@@ -1,19 +1,17 @@
-"""確定申告書（第一表・第二表）の記入値の画面と、源泉徴収票の入力。"""
+"""確定申告書（第一表・第二表）の記入値の画面。源泉徴収票の入力は salary_slip_dialog.py。"""
 
 from __future__ import annotations
+
+from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
     QDialog,
-    QFileDialog,
     QFrame,
-    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLayout,
-    QLineEdit,
     QMessageBox,
-    QScrollArea,
     QTableWidget,
     QTableWidgetItem,
     QVBoxLayout,
@@ -23,9 +21,19 @@ from PySide6.QtWidgets import (
 from taxreturn.core import tax_return
 from taxreturn.core.accounts import IncomeType
 from taxreturn.core.export import return_to_html, write_return_csv
-from taxreturn.core.ledger import Ledger, LedgerError, SalarySlip
-from taxreturn.ui.statement_page import _table, _yen_spin, html_to_pdf
-from taxreturn.ui.widgets import Card, Segment, button, label, repolish, yen
+from taxreturn.core.ledger import Ledger
+from taxreturn.ui.forms import (
+    FormLine,
+    amount_table,
+    ask_save_path,
+    clear_layout,
+    html_to_pdf,
+    section_card,
+    transparent_scroll,
+)
+from taxreturn.ui.salary_slip_dialog import SalarySlipDialog
+from taxreturn.ui.widgets import Card, Segment, button, label, yen
+
 
 INCOME_TYPE_HELP = {
     IncomeType.MISC_OTHER: "研究奨励費（JST SPRING・大学のフェローシップなど）は、JST・大学の案内で雑所得とされています。"
@@ -35,123 +43,19 @@ INCOME_TYPE_HELP = {
 }
 
 
-class SalarySlipDialog(QDialog):
-    """源泉徴収票1枚ぶんの入力。"""
-
-    def __init__(self, ledger: Ledger, year: int, slip: SalarySlip | None = None,
-                 parent: QWidget | None = None):
-        super().__init__(parent)
-        self.ledger = ledger
-        self.year = year
-        self.slip = slip
-        self.saved_id: int | None = None
-        self.setWindowTitle("源泉徴収票の編集" if slip else "源泉徴収票を追加")
-        self.setMinimumWidth(520)
-
-        self.payer_edit = QLineEdit(placeholderText="例：北海道大学（TA）")
-        self.payment_spin = _yen_spin()
-        self.payment_spin.setObjectName("amount")
-        self.withholding_spin = _yen_spin()
-        self.social_spin = _yen_spin()
-        self.memo_edit = QLineEdit(placeholderText="任意")
-        self.error_label = label("", "statusChip")
-        self.error_label.setProperty("tone", "warn")
-        self.error_label.hide()
-
-        grid = QGridLayout()
-        grid.setHorizontalSpacing(14)
-        grid.setVerticalSpacing(6)
-        rows = (("支払者（勤務先）", self.payer_edit), ("支払金額", self.payment_spin),
-                ("源泉徴収税額", self.withholding_spin), ("社会保険料等の金額", self.social_spin),
-                ("メモ", self.memo_edit))
-        for i, (title, w) in enumerate(rows):
-            grid.addWidget(label(title, "fieldLabel"), i * 2, 0)
-            grid.addWidget(w, i * 2 + 1, 0)
-
-        self.save_button = button("保存", "primary")
-        self.save_button.clicked.connect(self._save)
-        cancel = button("キャンセル", "ghost")
-        cancel.clicked.connect(self.reject)
-        footer = QHBoxLayout()
-        footer.addWidget(self.error_label)
-        footer.addStretch(1)
-        footer.addWidget(cancel)
-        footer.addWidget(self.save_button)
-
-        lay = QVBoxLayout(self)
-        lay.setContentsMargins(26, 22, 26, 20)
-        lay.setSpacing(8)
-        lay.addWidget(label(f"{year}年分 給与所得の源泉徴収票", "pageTitle"))
-        lay.addWidget(label("勤務先（TA・RA・アルバイトなど）ごとに1枚ずつ入力します。"
-                            "金額は源泉徴収票の同じ名前の欄をそのまま写してください。", "cardHint"))
-        lay.addSpacing(8)
-        lay.addLayout(grid)
-        lay.addSpacing(12)
-        lay.addLayout(footer)
-
-        if slip is not None:
-            self.payer_edit.setText(slip.payer)
-            self.payment_spin.setValue(slip.payment)
-            self.withholding_spin.setValue(slip.withholding)
-            self.social_spin.setValue(slip.social_insurance)
-            self.memo_edit.setText(slip.memo)
-
-    def _save(self) -> None:
-        s = SalarySlip(self.slip.id if self.slip else None, self.year, self.payer_edit.text(),
-                       self.payment_spin.value(), self.withholding_spin.value(), self.social_spin.value(),
-                       self.memo_edit.text().strip())
-        try:
-            if s.id is None:
-                self.saved_id = self.ledger.add_salary_slip(s)
-            else:
-                self.ledger.update_salary_slip(s)
-                self.saved_id = s.id
-        except LedgerError as e:
-            self.error_label.setText(str(e))
-            self.error_label.show()
-            return
-        self.accept()
-
-
-class FieldLine(QFrame):
+def field_line(f: tax_return.Field) -> FormLine:
     """第一表の1欄：記号・項目・金額。"""
-
-    def __init__(self, f: tax_return.Field):
-        super().__init__()
-        self.setObjectName("formTotal" if f.total else "formLine")
-        no = label(f.no, "formNo")
-        no.setFixedWidth(28)
-        no.setAlignment(Qt.AlignCenter)
-        name = label(f.label)
-        value = label(yen(f.amount))
-        value.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-        if f.total:
-            name.setStyleSheet("font-weight: 700;")
-            value.setStyleSheet("font-weight: 700;")
-        elif f.amount == 0:
-            value.setObjectName("muted")
-        lay = QHBoxLayout(self)
-        lay.setContentsMargins(12, 5, 14, 5)
-        lay.setSpacing(10)
-        lay.addWidget(no)
-        lay.addWidget(name, 1)
-        if f.note:
-            lay.addWidget(label(f.note, "cardHint"))
-        lay.addWidget(value)
-
-
-def _card(title: str) -> tuple[Card, QVBoxLayout]:
-    card = Card()
-    lay = QVBoxLayout(card)
-    lay.setContentsMargins(6, 12, 6, 10)
-    lay.setSpacing(0)
-    head = label(title, "sectionTitle")
-    head.setContentsMargins(12, 0, 0, 6)
-    lay.addWidget(head)
-    return card, lay
+    return FormLine(f.no, f.label, f.amount, total=f.total, note=f.note)
 
 
 class ReturnPage(QWidget):
+    add_label: str | None = None
+    exportable = True
+
+    @staticmethod
+    def subtitle(year: int) -> str:
+        return f"{year}年分 確定申告書（第一表・第二表）に記入する値"
+
     def __init__(self, ledger: Ledger, parent: QWidget | None = None):
         super().__init__(parent)
         self.ledger = ledger
@@ -195,13 +99,14 @@ class ReturnPage(QWidget):
             self.slip_table.horizontalHeaderItem(j).setTextAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.slip_table.doubleClicked.connect(lambda _: self.edit_slip())
         self.add_slip_button = button("＋  源泉徴収票を追加", "primary")
-        self.add_slip_button.clicked.connect(self.add_slip)
+        self.add_slip_button.clicked.connect(lambda: self.add_slip())
         self.edit_slip_button = button("編集")
         self.edit_slip_button.clicked.connect(self.edit_slip)
         self.delete_slip_button = button("削除", "danger")
         self.delete_slip_button.clicked.connect(self.delete_slip)
-        self.slip_empty = label("給与（TA・RA・アルバイトなど）がある場合は、勤務先から受け取った源泉徴収票を入力します。",
-                                "muted")
+        self.slip_empty = label("給与（TA・RA・アルバイトなど）は「取引」ではなくここに、勤務先から受け取った源泉徴収票を"
+                                "入力します。源泉徴収票の写真・PDF から読み取ることもできます。", "muted")
+        self.slip_empty.setWordWrap(True)
         slips = Card()
         pl = QVBoxLayout(slips)
         pl.setContentsMargins(18, 14, 18, 12)
@@ -237,14 +142,9 @@ class ReturnPage(QWidget):
         self.result_box.setSpacing(16)
         self.body_layout.addLayout(self.result_box)
         self.body_layout.addStretch(1)
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setWidget(self.body)
-        scroll.setStyleSheet("QScrollArea, QScrollArea > QWidget > QWidget { background: transparent; }")
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 0, 0, 0)
-        lay.addWidget(scroll)
+        lay.addWidget(transparent_scroll(self.body))
 
     # ----------------------------------------------------------------- render
     def refresh(self, year: int) -> None:
@@ -275,42 +175,30 @@ class ReturnPage(QWidget):
         self.edit_slip_button.setVisible(bool(slips))
         self.delete_slip_button.setVisible(bool(slips))
 
-    def _clear(self, layout) -> None:
-        while layout.count():
-            item = layout.takeAt(0)
-            w = item.widget()
-            if w is not None:
-                w.hide()
-                w.setParent(None)
-                w.deleteLater()
-            elif item.layout() is not None:
-                self._clear(item.layout())
-
     def _render(self) -> None:
         r = self.result
-        self._clear(self.warnings_layout)
+        clear_layout(self.warnings_layout)
         for msg in r.warnings:
             w = label(f"⚠️  {msg}")
             w.setWordWrap(True)
             self.warnings_layout.addWidget(w)
         self.warnings_card.setVisible(bool(r.warnings))
 
-        self._clear(self.result_box)
-        # 第一表（左）と扶養の判定・所得の計算（右）
+        clear_layout(self.result_box)
+        # 第一表（左）と所得の計算（右）
         cols = QHBoxLayout()
         cols.setSpacing(16)
         left = QVBoxLayout()
         left.setSpacing(16)
         for section in dict.fromkeys(f.section for f in r.fields):
-            card, cl = _card(section)
+            card, cl = section_card(section)
             for f in r.fields:
                 if f.section == section:
-                    cl.addWidget(FieldLine(f))
+                    cl.addWidget(field_line(f))
             left.addWidget(card)
         left.addStretch(1)
         right = QVBoxLayout()
         right.setSpacing(16)
-        right.addWidget(self._checks_card())
         right.addWidget(self._calc_card())
         right.addStretch(1)
         cols.addLayout(left, 1)
@@ -319,11 +207,12 @@ class ReturnPage(QWidget):
         self.result_box.addLayout(cols)
 
         self.result_box.addWidget(label("第二表", "pageSubtitle"))
-        card, cl = _card("所得の内訳（所得税及び復興特別所得税の源泉徴収税額）")
+        card, cl = section_card("所得の内訳（所得税及び復興特別所得税の源泉徴収税額）")
         if r.details:
-            cl.addWidget(_table(["所得の種類", "種目", "給与などの支払者", "収入金額", "源泉徴収税額"],
-                                [[d.kind, d.item, d.payer, d.revenue, d.withholding] for d in r.details],
-                                {3, 4}))
+            cl.addWidget(amount_table(["所得の種類", "種目", "給与などの支払者", "法人番号又は所在地", "収入金額", "源泉徴収税額"],
+                                [[d.kind, d.item, d.payer, d.payer_ref, d.revenue, d.withholding]
+                                 for d in r.details],
+                                {4, 5}))
         else:
             empty = label("記入する所得はありません", "muted")
             empty.setContentsMargins(12, 4, 0, 6)
@@ -338,36 +227,15 @@ class ReturnPage(QWidget):
         hint.setWordWrap(True)
         self.result_box.addWidget(hint)
 
-    def _checks_card(self) -> Card:
-        r = self.result
-        card, cl = _card(f"扶養などの判定（目安） ・ 合計所得金額 {yen(r.total_income)}")
-        for c in r.checks:
-            # 折り返す説明文は枠（QFrame）に入れると高さが足りなくなるため、カードのレイアウトに直接積む
-            head = QHBoxLayout()
-            head.setContentsMargins(12, 8, 14, 0)
-            head.addWidget(label(c.title), 1)
-            chip = label("対象" if c.ok else "対象外", "statusChip")
-            chip.setProperty("tone", "ok" if c.ok else "off")
-            repolish(chip)
-            head.addWidget(chip)
-            cl.addLayout(head)
-            detail = label(c.detail, "cardHint")
-            detail.setContentsMargins(12, 0, 14, 6)
-            cl.addWidget(detail)
-        note = label("年齢・学生かどうかなどの要件もあります。親の勤務先や税務署で確認してください。", "cardHint")
-        note.setContentsMargins(12, 6, 12, 0)
-        cl.addWidget(note)
-        return card
-
     def _calc_card(self) -> Card:
         r = self.result
-        card, cl = _card(f"{r.income_type.label}の計算")
+        card, cl = section_card(f"{r.income_type.label}の計算")
         rows = [tax_return.Field("", "", "収入金額", r.revenue)]
         rows += [tax_return.Field("", "", f"　{name}", v) for name, v in r.expense_rows]
         rows.append(tax_return.Field("", "", "必要経費 計", r.expenses, total=True))
         rows.append(tax_return.Field("", "", "差引金額", r.profit, total=True, note="収入金額 − 必要経費"))
         for f in rows:
-            cl.addWidget(FieldLine(f))
+            cl.addWidget(field_line(f))
         return card
 
     # ---------------------------------------------------------------- actions
@@ -383,8 +251,8 @@ class ReturnPage(QWidget):
             return None
         return self.slip_table.item(rows[0].row(), 0).data(Qt.UserRole)
 
-    def add_slip(self) -> int | None:
-        dlg = SalarySlipDialog(self.ledger, self.year, parent=self)
+    def add_slip(self, file: Path | None = None) -> int | None:
+        dlg = SalarySlipDialog(self.ledger, self.year, parent=self, file=file)
         if dlg.exec() == QDialog.Accepted:
             self.refresh(self.year)
             return dlg.saved_id
@@ -413,8 +281,7 @@ class ReturnPage(QWidget):
         if self.result is None:
             return
         if path is None:
-            path, _ = QFileDialog.getSaveFileName(
-                self, "CSVで保存", f"確定申告書_{self.year}年分.csv", "CSV (*.csv)")
+            path = ask_save_path(self, "CSV", f"確定申告書_{self.year}年分.csv")
         if path:
             write_return_csv(self.result, path)
 
@@ -422,7 +289,6 @@ class ReturnPage(QWidget):
         if self.result is None:
             return
         if path is None:
-            path, _ = QFileDialog.getSaveFileName(
-                self, "PDFで保存", f"確定申告書_{self.year}年分.pdf", "PDF (*.pdf)")
+            path = ask_save_path(self, "PDF", f"確定申告書_{self.year}年分.pdf")
         if path:
             html_to_pdf(return_to_html(self.result), f"{self.year}年分 確定申告書 記入値", path)

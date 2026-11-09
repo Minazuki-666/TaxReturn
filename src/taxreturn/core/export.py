@@ -186,9 +186,9 @@ def write_return_csv(r: TaxReturn, path: Path | str) -> None:
             w.writerow([fl.section, fl.no, fl.label, fl.amount, fl.note])
         w.writerow([])
         w.writerow(["第二表 所得の内訳"])
-        w.writerow(["所得の種類", "種目", "支払者", "収入金額", "源泉徴収税額"])
+        w.writerow(["所得の種類", "種目", "支払者の名称", "法人番号又は所在地", "収入金額", "源泉徴収税額"])
         for d in r.details:
-            w.writerow([d.kind, d.item, d.payer, d.revenue, d.withholding])
+            w.writerow([d.kind, d.item, d.payer, d.payer_ref, d.revenue, d.withholding])
         w.writerow([])
         w.writerow([f"{r.income_type.label}の計算"])
         w.writerow(["収入金額", r.revenue])
@@ -196,10 +196,6 @@ def write_return_csv(r: TaxReturn, path: Path | str) -> None:
             w.writerow([f"必要経費：{name}", v])
         w.writerow(["必要経費 計", r.expenses])
         w.writerow(["差引金額", r.profit])
-        w.writerow([])
-        w.writerow(["扶養などの判定（目安）", "合計所得金額", r.total_income])
-        for c in r.checks:
-            w.writerow([c.title, "対象" if c.ok else "対象外", c.detail])
         if r.warnings:
             w.writerow([])
             w.writerow(["確認事項"])
@@ -236,10 +232,10 @@ def return_to_html(r: TaxReturn) -> str:
     out.append("</table>")
     out.append("<h2>第二表 所得の内訳</h2>")
     if r.details:
-        out.append("<table width='100%'><tr><th>所得の種類</th><th>種目</th><th>支払者</th>"
+        out.append("<table width='100%'><tr><th>所得の種類</th><th>種目</th><th>支払者の名称</th><th>法人番号又は所在地</th>"
                    "<th>収入金額（円）</th><th>源泉徴収税額（円）</th></tr>")
         for d in r.details:
-            out.append(f"<tr><td>{e(d.kind)}</td><td>{e(d.item)}</td><td>{e(d.payer)}</td>"
+            out.append(f"<tr><td>{e(d.kind)}</td><td>{e(d.item)}</td><td>{e(d.payer)}</td><td>{e(d.payer_ref)}</td>"
                        f"<td align='right'>{_yen(d.revenue)}</td><td align='right'>{_yen(d.withholding)}</td></tr>")
         out.append("</table>")
     else:
@@ -250,9 +246,5 @@ def return_to_html(r: TaxReturn) -> str:
         out.append(f"<tr><td>必要経費：{e(name)}</td><td align='right'>{_yen(v)}</td></tr>")
     out.append(f"<tr class='total'><td>必要経費 計</td><td align='right'>{_yen(r.expenses)}</td></tr>")
     out.append(f"<tr class='total'><td>差引金額</td><td align='right'>{_yen(r.profit)}</td></tr></table>")
-    out.append(f"<h2>扶養などの判定（目安） 合計所得金額 {_yen(r.total_income)}円</h2><table width='100%'>")
-    for c in r.checks:
-        out.append(f"<tr><td>{e(c.title)}</td><td>{'対象' if c.ok else '対象外'}</td>"
-                   f"<td class='muted'>{e(c.detail)}</td></tr>")
-    out.append("</table></body></html>")
+    out.append("</body></html>")
     return "\n".join(out)

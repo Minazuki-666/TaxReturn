@@ -18,6 +18,8 @@ TA・RA・アルバイトの給与もある人。事業所得の人にも同じ�
 
 from __future__ import annotations
 
+import re
+import unicodedata
 from dataclasses import dataclass, field
 
 from taxreturn.core import statement, tax_rules
@@ -43,18 +45,10 @@ class IncomeDetail:
 
     kind: str  # 所得の種類（給与・雑など）
     item: str  # 種目（給料・研究奨励費など）
-    payer: str  # 給与などの支払者
+    payer: str  # 給与などの支払者（名称）
     revenue: int  # 収入金額
     withholding: int  # 源泉徴収税額
-
-
-@dataclass(frozen=True)
-class Check:
-    """扶養などの所得要件の判定（目安）。"""
-
-    title: str
-    ok: bool  # 要件を満たすか
-    detail: str
+    payer_ref: str = ""  # 支払者の法人番号又は所在地
 
 
 @dataclass
@@ -76,7 +70,6 @@ class TaxReturn:
     fields: list[Field]
     details: list[IncomeDetail]
     total_income: int  # 合計所得金額
-    checks: list[Check]
     warnings: list[str] = field(default_factory=list)
 
     def amount(self, no: str) -> int:
@@ -95,6 +88,37 @@ _REVENUE_SYMBOL = {IncomeType.BUSINESS: "ア", IncomeType.MISC_BUSINESS: "キ", 
 _INCOME_NO = {IncomeType.BUSINESS: "①", IncomeType.MISC_BUSINESS: "⑧", IncomeType.MISC_OTHER: "⑨"}
 _LABEL = {IncomeType.BUSINESS: "事業（営業等）", IncomeType.MISC_BUSINESS: "雑（業務）",
           IncomeType.MISC_OTHER: "雑（その他）"}
+
+
+# 給与（TA・RA・アルバイトなど）らしい言葉。帳簿の収入に給与を入れてしまうのを防ぐ
+_SALARY_WORDS = ("給与", "給料", "賃金", "時給", "アルバイト", "バイト", "パート", "源泉徴収票",
+                 "ティーチングアシスタント", "ティーチング・アシスタント", "リサーチアシスタント", "リサーチ・アシスタント")
+_SALARY_ABBR = re.compile(r"(?<![A-Za-z])(TA|RA)(?![A-Za-z])")
+
+
+def salary_word(*texts: str) -> str | None:
+    """文字列に給与らしい言葉があれば、その言葉を返す（なければ None）。"""
+    for text in texts:
+        t = unicodedata.normalize("NFKC", text or "")
+        for w in _SALARY_WORDS:
+            if w in t:
+                return w
+        m = _SALARY_ABBR.search(t)
+        if m:
+            return m.group(1)
+    return None
+
+
+def salary_like_transactions(ledger: Ledger, year: int) -> list[tuple[str, str]]:
+    """帳簿の収入のうち、給与らしい取引の（取引先, 見つかった言葉）。"""
+    out = []
+    for tx in ledger.transactions(year):
+        if tx.kind is not Kind.INCOME:
+            continue
+        word = salary_word(tx.counterparty, tx.memo, *(ln.description for ln in tx.lines))
+        if word:
+            out.append((tx.counterparty or "（取引先なし）", word))
+    return out
 
 
 def _income_details(ledger: Ledger, year: int, kind_label: str) -> list[IncomeDetail]:
@@ -156,27 +180,20 @@ def build(ledger: Ledger, year: int) -> TaxReturn:
                         note="国民年金・国民健康保険など自分で払った分は別に足す"))
 
     # 第二表 所得の内訳
-    details = [IncomeDetail("給与", "給料", s.payer, s.payment, s.withholding) for s in slips]
+    details = [IncomeDetail("給与", "給料", s.payer, s.payment, s.withholding, s.payer_ref) for s in slips]
     if it.is_misc:
         details += _income_details(ledger, year, _LABEL[it])
 
-    # 扶養などの判定（目安）
-    other_than_salary = max(book_income, 0)
-    checks = [
-        Check("親の扶養控除の対象（扶養親族）", total_income <= rules.dependent_limit,
-              f"合計所得金額 {rules.dependent_limit:,}円以下"),
-        Check("特定親族特別控除の対象（19〜22歳）",
-              rules.dependent_limit < total_income <= rules.specific_relative_limit,
-              f"合計所得金額 {rules.dependent_limit + 1:,}〜{rules.specific_relative_limit:,}円（親の控除額は段階的）"),
-        Check("勤労学生控除", total_income <= rules.working_student_limit and other_than_salary
-              <= rules.working_student_other_limit,
-              f"合計所得金額 {rules.working_student_limit:,}円以下、かつ給与以外の所得 "
-              f"{rules.working_student_other_limit:,}円以下"),
-    ]
-
     warnings: list[str] = []
+    salary_like = salary_like_transactions(ledger, year)
+    if salary_like:
+        shown = "、".join(f"{cp}（{w}）" for cp, w in salary_like[:3]) + ("ほか" if len(salary_like) > 3 else "")
+        warnings.append(
+            f"帳簿の収入に給与のような取引が {len(salary_like)} 件あります：{shown}。"
+            f"TA・RA・アルバイトなどの給与は、取引ではなく下の「源泉徴収票を追加」から入れてください。"
+            f"帳簿に入れたままだと{_LABEL[it]}の収入に入り、給与所得控除が引かれません。")
     if not rules.known:
-        warnings.append(f"{year}年分の給与所得控除・所得要件は未収録のため、近い年分の値で計算しています。")
+        warnings.append(f"{year}年分の給与所得控除は未収録のため、近い年分の値で計算しています。")
     if it.is_misc and profit < 0:
         warnings.append(f"雑所得が {profit:,}円の赤字です。赤字は0円として扱い、給与所得とは相殺できません。")
     if it.is_misc and settings.family_deduction:
@@ -186,6 +203,9 @@ def build(ledger: Ledger, year: int) -> TaxReturn:
             f"業務に係る雑所得の収入金額が300万円を超えています。{year + 2}年分は現金預金取引等関係書類の保存が必要です"
             f"（1,000万円を超えると {year + 2}年分に収支内訳書の添付も必要）。"
         )
+    if any(not s.payer_ref for s in slips):
+        warnings.append("第二表の「所得の内訳」には支払者の法人番号又は所在地も書きます。"
+                        "源泉徴収票の編集で入力してください。")
     for msg in st.warnings:
         if it.is_misc and (msg.startswith("様式に欄のない") or msg.startswith("専従者控除が")):
             continue  # 収支内訳書の様式に関する注意は雑所得では不要
@@ -195,5 +215,5 @@ def build(ledger: Ledger, year: int) -> TaxReturn:
         year=year, income_type=it, revenue=revenue, expenses=expenses, profit=profit,
         expense_rows=expense_rows, salary_slips=slips, salary_revenue=salary_revenue,
         salary_income=salary_income, withholding=withholding, social_insurance=social,
-        fields=fields, details=details, total_income=total_income, checks=checks, warnings=warnings,
+        fields=fields, details=details, total_income=total_income, warnings=warnings,
     )
