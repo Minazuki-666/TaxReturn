@@ -181,3 +181,16 @@ def test_main_window_shows_first_run(qtbot, ledger, monkeypatch):
     rr.save_config(ledger.data_dir, setup_done=True)
     w.show_first_run()
     assert shown == [True]
+
+
+def test_theme_icons_exist_for_combo_arrow_and_check():
+    import re
+
+    for t in (theme.LIGHT, theme.DARK):
+        css = theme.stylesheet(t)
+        paths = re.findall(r'url\("([^"]+)"\)', css)
+        names = {p.rsplit("/", 1)[-1] for p in paths}
+        assert {"arrow.svg", "check.svg"} <= names
+        for p in paths:
+            text = open(p, encoding="utf-8").read()
+            assert text.startswith("<svg") and (t.muted in text or t.on_primary in text)

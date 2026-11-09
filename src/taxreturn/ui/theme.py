@@ -6,7 +6,10 @@ OS がダークモードのときはダーク配色に切り替える。
 
 from __future__ import annotations
 
+import hashlib
+import tempfile
 from dataclasses import dataclass
+from pathlib import Path
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QPalette
@@ -121,7 +124,31 @@ def dark_for(choice: str | None, app: QApplication) -> bool:
     return is_dark(app)
 
 
+def _icon_dir(t: Tokens) -> Path:
+    """スタイルシートで使うアイコン（▼ と ✓）を、テーマの色で SVG に書き出す。
+
+    Qt のスタイルシートは data URL を読めないので、一時フォルダにファイルとして置く。
+    """
+    icons = {
+        "arrow.svg": f'<svg xmlns="http://www.w3.org/2000/svg" width="12" height="12" viewBox="0 0 12 12">'
+                     f'<path d="M2.5 4.5 6 8l3.5-3.5" fill="none" stroke="{t.muted}" stroke-width="1.6" '
+                     f'stroke-linecap="round" stroke-linejoin="round"/></svg>',
+        "check.svg": f'<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16">'
+                     f'<path d="M3.5 8.3 6.6 11.3 12.5 4.9" fill="none" stroke="{t.on_primary}" stroke-width="2" '
+                     f'stroke-linecap="round" stroke-linejoin="round"/></svg>',
+    }
+    key = hashlib.sha1("".join(icons.values()).encode()).hexdigest()[:10]
+    d = Path(tempfile.gettempdir()) / f"taxreturn-icons-{key}"
+    d.mkdir(exist_ok=True)
+    for name, svg in icons.items():
+        f = d / name
+        if not f.exists():
+            f.write_text(svg, encoding="utf-8")
+    return d
+
+
 def stylesheet(t: Tokens) -> str:
+    icons = _icon_dir(t).as_posix()  # Windows でもスタイルシートには / 区切りで書く
     return f"""
 * {{ outline: none; }}
 QWidget {{ color: {t.text}; font-size: 13px; }}
@@ -190,7 +217,8 @@ QLineEdit, QComboBox, QSpinBox, QDateEdit {{
 QLineEdit:focus, QComboBox:focus, QSpinBox:focus, QDateEdit:focus {{ border: 1px solid {t.primary}; }}
 QLineEdit#search {{ padding-left: 12px; min-width: 240px; }}
 QLineEdit#amount, QSpinBox#amount {{ font-size: 20px; font-weight: 700; padding: 8px 12px; }}
-QComboBox::drop-down, QDateEdit::drop-down {{ border: none; width: 24px; }}
+QComboBox::drop-down, QDateEdit::drop-down {{ border: none; width: 28px; }}
+QComboBox::down-arrow, QDateEdit::down-arrow {{ image: url("{icons}/arrow.svg"); width: 12px; height: 12px; }}
 QSpinBox::up-button, QSpinBox::down-button {{ border: none; background: transparent; width: 20px; }}
 QSpinBox::up-button:hover, QSpinBox::down-button:hover {{ background: {t.surface_alt}; }}
 QComboBox QAbstractItemView {{
@@ -238,7 +266,8 @@ QMessageBox {{ background: {t.surface}; }}
 QCheckBox {{ spacing: 8px; }}
 QCheckBox::indicator {{ width: 16px; height: 16px; border: 1.5px solid {t.muted}; border-radius: 4px;
     background: {t.surface}; }}
-QCheckBox::indicator:checked {{ background: {t.primary}; border-color: {t.primary}; }}
+QCheckBox::indicator:checked {{ background: {t.primary}; border-color: {t.primary};
+    image: url("{icons}/check.svg"); }}
 """
 
 
