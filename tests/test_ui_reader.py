@@ -130,12 +130,44 @@ def test_settings_dialog_saves_key(qtbot, tmp_path, monkeypatch):
     monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
     dlg = SettingsDialog(tmp_path)
     qtbot.addWidget(dlg)
+    assert dlg.provider() == "anthropic" and not dlg.url_edit.isVisibleTo(dlg)
     dlg.key_edit.setText("  sk-ant-test  ")
     dlg.model_combo.setCurrentIndex(dlg.model_combo.findData("claude-haiku-5-5"))
     dlg._save()
     cfg = rr.load_config(tmp_path)
-    assert cfg == {"anthropic_api_key": "sk-ant-test", "model": "claude-haiku-5-5"}
+    assert cfg == {"provider": "anthropic",
+                   "providers": {"anthropic": {"api_key": "sk-ant-test", "model": "claude-haiku-5-5"}}}
     dlg2 = SettingsDialog(tmp_path)
     qtbot.addWidget(dlg2)
     assert dlg2.key_edit.text() == "sk-ant-test"
-    assert dlg2.model_combo.currentData() == "claude-haiku-5-5"
+    assert dlg2.model() == "claude-haiku-5-5"
+
+
+def test_settings_dialog_other_providers(qtbot, tmp_path, monkeypatch):
+    for env in ("ANTHROPIC_API_KEY", "OPENAI_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.delenv(env, raising=False)
+    rr.save_config(tmp_path, anthropic_api_key="sk-ant-old")  # 古い形式の設定
+    dlg = SettingsDialog(tmp_path)
+    qtbot.addWidget(dlg)
+    assert dlg.key_edit.text() == "sk-ant-old"
+    dlg.provider_combo.setCurrentIndex(dlg.provider_combo.findData("openai"))
+    assert dlg.key_edit.text() == "" and dlg.model() == "gpt-6-astra"
+    dlg.key_edit.setText("sk-openai")
+    dlg.model_combo.setEditText("gpt-new-model")  # 一覧にないモデル名も入力できる
+    dlg.provider_combo.setCurrentIndex(dlg.provider_combo.findData("custom"))
+    assert dlg.url_edit.isVisibleTo(dlg)
+    dlg.url_edit.setText("http://localhost:11434/v1")
+    dlg.model_combo.setEditText("qwen-vl")
+    dlg.provider_combo.setCurrentIndex(dlg.provider_combo.findData("openai"))
+    assert dlg.key_edit.text() == "sk-openai" and dlg.model() == "gpt-new-model"  # 切り替えても入力は残る
+    dlg._save()
+    cfg = rr.load_config(tmp_path)
+    assert cfg["provider"] == "openai" and "anthropic_api_key" not in cfg
+    assert cfg["providers"] == {
+        "anthropic": {"api_key": "sk-ant-old"},
+        "openai": {"api_key": "sk-openai", "model": "gpt-new-model"},
+        "custom": {"model": "qwen-vl", "base_url": "http://localhost:11434/v1"},
+    }
+    reader = rr.default_reader(tmp_path)
+    assert isinstance(reader, rr.OpenAICompatibleReader)
+    assert (reader.model, reader.base_url, reader.api_key) == ("gpt-new-model", "https://api.openai.com/v1", "sk-openai")

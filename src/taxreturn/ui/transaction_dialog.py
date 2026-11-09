@@ -478,7 +478,7 @@ class TransactionDialog(QDialog):
             return
         if reader is None:
             self._show_read_status(
-                "読み取りには Anthropic の API キーが必要です。左下の「設定」から登録してください。", "warn")
+                "読み取りには AI の API キーが必要です。左下の「設定」で使う AI とキーを登録してください。", "warn")
             return
         accounts = self.ledger.accounts(include_auto=False)
         self.reading = True
