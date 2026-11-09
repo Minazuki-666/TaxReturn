@@ -111,7 +111,21 @@ def test_depreciation_not_offered(qtbot, ledger):
     assert "減価償却費" not in names and "消耗品費" in names
     dlg.kind_segment.set_value(Kind.INCOME)
     names = [combo.itemText(i) for i in range(combo.count())]
-    assert names == ["売上（収入）金額", "家事消費", "その他の収入"]
+    # 初期設定の所得区分は雑所得（その他）なので、事業でしか使わない「家事消費」は出さない
+    assert names == ["研究奨励費", "売上（収入）金額", "その他の収入"]
+
+
+def test_business_year_offers_business_accounts(qtbot, ledger):
+    from datetime import date
+
+    from taxreturn.core.accounts import IncomeType
+
+    ledger.set_income_type(date.today().year, IncomeType.BUSINESS)
+    dlg = TransactionDialog(ledger)
+    qtbot.addWidget(dlg)
+    combo = dlg.rows[0].account_combo
+    names = [combo.itemText(i) for i in range(combo.count())]
+    assert "仕入金額" in names and "給料賃金" in names
 
 
 def test_duplicate_evidence_shows_error_and_keeps_dialog(qtbot, ledger, tmp_path, monkeypatch):

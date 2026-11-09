@@ -130,9 +130,13 @@ def build(ledger: Ledger, year: int) -> Statement:
             a = ln.account
             if a.category is Category.ASSET:
                 continue
-            if a.is_system:
+            if a.code == "stipend":
+                # 研究奨励費は売上（収入）金額に含める（業務に係る雑所得で収支内訳書を使う場合）
+                by_code["sales"] = by_code.get("sales", 0) + ln.booked_amount
+            elif a.is_system and (a.code in NUMBERED or a.code in OTHER_EXPENSES or a.code == "misc"):
                 by_code[a.code] = by_code.get(a.code, 0) + ln.booked_amount
             else:
+                # 様式に欄のない科目（独自の科目、授業料などの研究向け科目）は空欄に書く
                 custom[a.name] = custom.get(a.name, 0) + ln.booked_amount
     by_code["depreciation"] = ledger.depreciation_total(year)
 
@@ -216,7 +220,7 @@ def build(ledger: Ledger, year: int) -> Statement:
     warnings: list[str] = []
     if len(custom) > 2:
         warnings.append(
-            f"独自の経費科目が {len(custom)} 個あります。様式の空欄に収まらない場合は雑費にまとめるなど調整してください。"
+            f"様式に欄のない経費科目が {len(custom)} 個あります。様式の空欄に収まらない場合は雑費にまとめるなど調整してください。"
         )
     if l20 and l19 > 0 and l20 > l19:
         warnings.append("専従者控除が専従者控除前の所得金額を超えています。控除額を確認してください。")
@@ -231,7 +235,7 @@ def build(ledger: Ledger, year: int) -> Statement:
         year=year,
         lines=lines,
         depreciation=dep_rows,
-        sales=_party_rows(ledger, year, "sales"),
+        sales=_party_rows(ledger, year, "sales") + _party_rows(ledger, year, "stipend"),
         purchases=_party_rows(ledger, year, "purchases"),
         rents=_party_rows(ledger, year, "rent"),
         interests=_party_rows(ledger, year, "interest"),

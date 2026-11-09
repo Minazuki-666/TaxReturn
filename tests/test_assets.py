@@ -132,7 +132,9 @@ def test_migrates_v2_database(tmp_path):
     conn.commit()
     conn.close()
     lg = Ledger(tmp_path)
-    assert [a.code for a in lg.accounts()] == ["supplies", "fixed_asset"]
+    # v3 で固定資産の購入、v5 で研究奨励費向けの科目が足される
+    assert [a.code for a in lg.accounts()] == [
+        "stipend", "supplies", "tuition", "books", "conference", "fixed_asset"]
     assert lg.assets() == []
     lg.close()
 

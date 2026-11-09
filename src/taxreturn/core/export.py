@@ -7,6 +7,7 @@ import html
 from pathlib import Path
 
 from taxreturn.core.statement import Statement
+from taxreturn.core.tax_return import TaxReturn
 
 DEPRECIATION_HEADERS = (
     "減価償却資産の名称等", "面積又は数量", "取得年月", "取得価額", "償却の基礎になる金額", "償却方法",
@@ -141,4 +142,93 @@ def to_html(st: Statement) -> str:
                        + "</tr>")
         out.append("</table>")
     out.append("</body></html>")
+    return "\n".join(out)
+
+
+# ---------------------------------------------------------------- 確定申告書
+RETURN_NOTE = ("帳簿と源泉徴収票から計算した値です。所得控除と税額は e-Tax の確定申告書等作成コーナーで"
+               "計算してください。欄の記号・番号は令和7年分の手引きに合わせています。")
+
+
+def write_return_csv(r: TaxReturn, path: Path | str) -> None:
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow([f"{r.year}年分 確定申告書 記入値（{r.income_type.label}＋給与所得）"])
+        w.writerow([RETURN_NOTE])
+        w.writerow([])
+        w.writerow(["第一表"])
+        w.writerow(["区分", "欄", "項目", "金額", "計算"])
+        for fl in r.fields:
+            w.writerow([fl.section, fl.no, fl.label, fl.amount, fl.note])
+        w.writerow([])
+        w.writerow(["第二表 所得の内訳"])
+        w.writerow(["所得の種類", "種目", "支払者", "収入金額", "源泉徴収税額"])
+        for d in r.details:
+            w.writerow([d.kind, d.item, d.payer, d.revenue, d.withholding])
+        w.writerow([])
+        w.writerow([f"{r.income_type.label}の計算"])
+        w.writerow(["収入金額", r.revenue])
+        for name, v in r.expense_rows:
+            w.writerow([f"必要経費：{name}", v])
+        w.writerow(["必要経費 計", r.expenses])
+        w.writerow(["差引金額", r.profit])
+        w.writerow([])
+        w.writerow(["扶養などの判定（目安）", "合計所得金額", r.total_income])
+        for c in r.checks:
+            w.writerow([c.title, "対象" if c.ok else "対象外", c.detail])
+        if r.warnings:
+            w.writerow([])
+            w.writerow(["確認事項"])
+            for msg in r.warnings:
+                w.writerow([msg])
+
+
+def return_to_html(r: TaxReturn) -> str:
+    e = html.escape
+    out = [
+        "<html><head><style>",
+        "body { font-size: 9pt; }",
+        "h1 { font-size: 15pt; margin: 0 0 4px 0; }",
+        "h2 { font-size: 11pt; margin: 14px 0 4px 0; }",
+        "table { border-collapse: collapse; }",
+        "th, td { border: 1px solid #98A2B3; padding: 3px 6px; }",
+        "th { background: #F2F4F7; font-weight: bold; }",
+        "tr.total td { font-weight: bold; background: #F9FAFB; }",
+        ".muted { color: #667085; }",
+        "</style></head><body>",
+        f"<h1>{r.year}年分 確定申告書 記入値（{e(r.income_type.label)}＋給与所得）</h1>",
+        f"<p class='muted'>{e(RETURN_NOTE)}</p>",
+    ]
+    if r.warnings:
+        out.append("<h2>確認事項</h2><ul>")
+        out += [f"<li>{e(m)}</li>" for m in r.warnings]
+        out.append("</ul>")
+    out.append("<h2>第一表</h2><table width='100%'>")
+    out.append("<tr><th>区分</th><th>欄</th><th>項目</th><th>金額（円）</th><th>計算</th></tr>")
+    for fl in r.fields:
+        cls = " class='total'" if fl.total else ""
+        out.append(f"<tr{cls}><td>{e(fl.section)}</td><td align='center'>{e(fl.no)}</td><td>{e(fl.label)}</td>"
+                   f"<td align='right'>{_yen(fl.amount)}</td><td class='muted'>{e(fl.note)}</td></tr>")
+    out.append("</table>")
+    out.append("<h2>第二表 所得の内訳</h2>")
+    if r.details:
+        out.append("<table width='100%'><tr><th>所得の種類</th><th>種目</th><th>支払者</th>"
+                   "<th>収入金額（円）</th><th>源泉徴収税額（円）</th></tr>")
+        for d in r.details:
+            out.append(f"<tr><td>{e(d.kind)}</td><td>{e(d.item)}</td><td>{e(d.payer)}</td>"
+                       f"<td align='right'>{_yen(d.revenue)}</td><td align='right'>{_yen(d.withholding)}</td></tr>")
+        out.append("</table>")
+    else:
+        out.append("<p class='muted'>記入する所得はありません。</p>")
+    out.append(f"<h2>{e(r.income_type.label)}の計算</h2><table width='60%'>")
+    out.append(f"<tr><td>収入金額</td><td align='right'>{_yen(r.revenue)}</td></tr>")
+    for name, v in r.expense_rows:
+        out.append(f"<tr><td>必要経費：{e(name)}</td><td align='right'>{_yen(v)}</td></tr>")
+    out.append(f"<tr class='total'><td>必要経費 計</td><td align='right'>{_yen(r.expenses)}</td></tr>")
+    out.append(f"<tr class='total'><td>差引金額</td><td align='right'>{_yen(r.profit)}</td></tr></table>")
+    out.append(f"<h2>扶養などの判定（目安） 合計所得金額 {_yen(r.total_income)}円</h2><table width='100%'>")
+    for c in r.checks:
+        out.append(f"<tr><td>{e(c.title)}</td><td>{'対象' if c.ok else '対象外'}</td>"
+                   f"<td class='muted'>{e(c.detail)}</td></tr>")
+    out.append("</table></body></html>")
     return "\n".join(out)
