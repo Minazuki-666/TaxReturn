@@ -26,6 +26,7 @@ from taxreturn.core.accounts import Category, Kind
 from taxreturn.core.ledger import Ledger, LedgerError, Transaction
 from taxreturn.ui.assets_page import AssetsPage
 from taxreturn.ui.breakdown_page import BreakdownPage
+from taxreturn.ui.statement_page import StatementPage
 from taxreturn.ui.transaction_dialog import TransactionDialog
 from taxreturn.ui.widgets import Card, PillDelegate, Segment, StatCard, button, label
 
@@ -198,7 +199,7 @@ class Sidebar(QFrame):
         nav("固定資産", MainWindow.PAGE_ASSETS)
         lay.addWidget(label("集計・申告", "navSection"))
         nav("経費の内訳", MainWindow.PAGE_BREAKDOWN)
-        nav("収支内訳書", None, soon="ステップ3で追加予定")
+        nav("収支内訳書", MainWindow.PAGE_STATEMENT)
         self.group.button(MainWindow.PAGE_TRANSACTIONS).setChecked(True)
         self.group.idClicked.connect(window.set_page)
         lay.addStretch(1)
@@ -211,8 +212,8 @@ class Sidebar(QFrame):
 
 
 class MainWindow(QMainWindow):
-    PAGE_TRANSACTIONS, PAGE_ASSETS, PAGE_BREAKDOWN = 0, 1, 2
-    PAGE_TITLES = ("取引", "固定資産", "経費の内訳")
+    PAGE_TRANSACTIONS, PAGE_ASSETS, PAGE_BREAKDOWN, PAGE_STATEMENT = 0, 1, 2, 3
+    PAGE_TITLES = ("取引", "固定資産", "経費の内訳", "収支内訳書")
 
     def __init__(self, ledger: Ledger):
         super().__init__()
@@ -232,11 +233,17 @@ class MainWindow(QMainWindow):
         self.year_combo.setMinimumWidth(120)
         self.add_button = button("＋  取引を追加", "primary", tooltip="Ctrl+N")
         self.add_button.clicked.connect(self._add_on_page)
+        self.csv_button = button("CSVで保存")
+        self.csv_button.clicked.connect(lambda: self.statement_page.export_csv())
+        self.pdf_button = button("PDFで保存", "primary")
+        self.pdf_button.clicked.connect(lambda: self.statement_page.export_pdf())
         header = QHBoxLayout()
         header.addLayout(heading, 1)
         header.addWidget(self.year_combo)
         header.addSpacing(8)
         header.addWidget(self.add_button)
+        header.addWidget(self.csv_button)
+        header.addWidget(self.pdf_button)
 
         # ---- サマリーカード
         self.income_card = StatCard("収入合計", "income")
@@ -334,8 +341,9 @@ class MainWindow(QMainWindow):
         tx_lay.addWidget(list_card, 1)
         self.assets_page = AssetsPage(ledger)
         self.breakdown_page = BreakdownPage(ledger)
+        self.statement_page = StatementPage(ledger)
         self.pages = QStackedWidget()
-        for w in (tx_page, self.assets_page, self.breakdown_page):
+        for w in (tx_page, self.assets_page, self.breakdown_page, self.statement_page):
             self.pages.addWidget(w)
 
         page_lay.addLayout(header)
@@ -394,7 +402,9 @@ class MainWindow(QMainWindow):
         if btn is not None and not btn.isChecked():
             btn.setChecked(True)
         self.title.setText(self.PAGE_TITLES[page])
-        self.add_button.setVisible(page != self.PAGE_BREAKDOWN)
+        self.add_button.setVisible(page in (self.PAGE_TRANSACTIONS, self.PAGE_ASSETS))
+        self.csv_button.setVisible(page == self.PAGE_STATEMENT)
+        self.pdf_button.setVisible(page == self.PAGE_STATEMENT)
         self.add_button.setText("＋  資産を登録" if page == self.PAGE_ASSETS else "＋  取引を追加")
         self.refresh_all()
 
@@ -410,12 +420,15 @@ class MainWindow(QMainWindow):
         year = self.current_year()
         self.assets_page.refresh(year)
         self.breakdown_page.refresh(year)
+        self.statement_page.refresh(year)
         page = self.pages.currentIndex()
         if page == self.PAGE_ASSETS:
             n = len(self.ledger.assets(year))
             self.subtitle.setText(f"{year}年分の減価償却 ・ {n} 件")
         elif page == self.PAGE_BREAKDOWN:
             self.subtitle.setText(f"{year}年分の経費を科目ごとに集計")
+        elif page == self.PAGE_STATEMENT:
+            self.subtitle.setText(f"{year}年分 収支内訳書（一般用）に記入する値")
 
     def current_year(self) -> int:
         return self.year_combo.currentData()
