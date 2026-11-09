@@ -228,3 +228,24 @@ class DropZone(QFrame):
         repolish(self)
         self.file_dropped.emit(Path(e.mimeData().urls()[0].toLocalFile()))
         e.acceptProposedAction()
+
+
+def styled_table(row_height: int = 44):
+    """一覧用の表（罫線なし・行選択・編集不可）。"""
+    from PySide6.QtWidgets import QAbstractItemView, QTableView
+
+    t = QTableView()
+    t.setSelectionBehavior(QAbstractItemView.SelectRows)
+    t.setSelectionMode(QAbstractItemView.SingleSelection)
+    t.setEditTriggers(QAbstractItemView.NoEditTriggers)
+    t.setShowGrid(False)
+    t.setWordWrap(False)
+    t.setFrameShape(QFrame.NoFrame)
+    t.verticalHeader().setVisible(False)
+    t.verticalHeader().setDefaultSectionSize(row_height)
+    t.horizontalHeader().setHighlightSections(False)
+    return t
+
+
+def yen(v: int) -> str:
+    return f"¥{v:,}"

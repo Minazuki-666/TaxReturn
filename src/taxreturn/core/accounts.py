@@ -16,10 +16,11 @@ class Category(str, Enum):
     INCOME = "income"  # 収入金額
     COST = "cost"  # 売上原価（仕入）
     EXPENSE = "expense"  # 経費
+    ASSET = "asset"  # 固定資産の購入（経費にせず、減価償却で毎年経費にする）
 
     @property
     def label(self) -> str:
-        return {"income": "収入", "cost": "売上原価", "expense": "経費"}[self.value]
+        return {"income": "収入", "cost": "売上原価", "expense": "経費", "asset": "資産"}[self.value]
 
 
 class Kind(str, Enum):
@@ -35,7 +36,7 @@ class Kind(str, Enum):
     def allows(self, category: Category) -> bool:
         if self is Kind.INCOME:
             return category is Category.INCOME
-        return category in (Category.COST, Category.EXPENSE)
+        return category in (Category.COST, Category.EXPENSE, Category.ASSET)
 
 
 @dataclass(frozen=True)
@@ -71,4 +72,6 @@ DEFAULT_ACCOUNTS: tuple[AccountSeed, ...] = (
     AccountSeed("supplies", "消耗品費", Category.EXPENSE),
     AccountSeed("welfare", "福利厚生費", Category.EXPENSE),
     AccountSeed("misc", "雑費", Category.EXPENSE),
+    # 10万円以上の備品など。取引としては記録するが経費には入れず、固定資産台帳で償却する
+    AccountSeed("fixed_asset", "固定資産の購入", Category.ASSET),
 )

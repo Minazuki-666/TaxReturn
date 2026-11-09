@@ -31,9 +31,10 @@ from dataclasses import dataclass, field
 from datetime import date, datetime
 from pathlib import Path
 
+from taxreturn.core import depreciation as dep
 from taxreturn.core.accounts import DEFAULT_ACCOUNTS, Category, Kind
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _SCHEMA_V1 = """
 CREATE TABLE accounts (
@@ -110,6 +111,44 @@ DROP TABLE transactions;
 ALTER TABLE transactions_v2 RENAME TO transactions;
 CREATE INDEX idx_transactions_year ON transactions(year, tx_date);
 CREATE INDEX idx_lines_tx ON transaction_lines(transaction_id);
+"""
+
+
+# v3: 固定資産台帳。科目に「資産」区分（固定資産の購入）を足すため accounts も作り直す
+_MIGRATE_V2_TO_V3 = """
+CREATE TABLE accounts_v3 (
+    id          INTEGER PRIMARY KEY,
+    code        TEXT    NOT NULL UNIQUE,
+    name        TEXT    NOT NULL UNIQUE,
+    category    TEXT    NOT NULL CHECK (category IN ('income', 'cost', 'expense', 'asset')),
+    auto_only   INTEGER NOT NULL DEFAULT 0,
+    is_system   INTEGER NOT NULL DEFAULT 0,
+    sort_order  REAL    NOT NULL
+);
+INSERT INTO accounts_v3 SELECT id, code, name, category, auto_only, is_system, sort_order FROM accounts;
+DROP TABLE accounts;
+ALTER TABLE accounts_v3 RENAME TO accounts;
+INSERT OR IGNORE INTO accounts (code, name, category, auto_only, is_system, sort_order)
+    VALUES ('fixed_asset', '固定資産の購入', 'asset', 0, 1, 10000);
+
+CREATE TABLE fixed_assets (
+    id              INTEGER PRIMARY KEY,
+    name            TEXT    NOT NULL,                 -- 減価償却資産の名称
+    quantity        TEXT    NOT NULL DEFAULT '',      -- 面積又は数量
+    acquired_date   TEXT    NOT NULL,                 -- 取得年月日
+    start_date      TEXT    NOT NULL,                 -- 事業に使い始めた日
+    cost            INTEGER NOT NULL CHECK (cost > 0),-- 取得価額
+    method          TEXT    NOT NULL CHECK (method IN ('straight', 'lump3')),
+    useful_life     INTEGER CHECK (useful_life IS NULL OR useful_life >= 2),
+    business_ratio  INTEGER NOT NULL DEFAULT 100 CHECK (business_ratio BETWEEN 0 AND 100),
+    disposed_date   TEXT,                             -- 売却・除却した日
+    transaction_id  INTEGER REFERENCES transactions(id) ON DELETE SET NULL,  -- 購入した取引
+    memo            TEXT    NOT NULL DEFAULT '',
+    created_at      TEXT    NOT NULL,
+    updated_at      TEXT    NOT NULL,
+    CHECK (start_date >= acquired_date)
+);
+CREATE INDEX idx_assets_tx ON fixed_assets(transaction_id);
 """
 
 
@@ -202,7 +241,13 @@ class Transaction:
 
     @property
     def booked_amount(self) -> int:
-        return sum(ln.booked_amount for ln in self.lines)
+        """収支に計上する額。固定資産の購入は減価償却で経費にするので含めない。"""
+        return sum(ln.booked_amount for ln in self.lines if ln.account.category is not Category.ASSET)
+
+    @property
+    def asset_amount(self) -> int:
+        """固定資産の購入額（固定資産台帳で償却する分）。"""
+        return sum(ln.amount for ln in self.lines if ln.account.category is Category.ASSET)
 
     @property
     def description(self) -> str:
@@ -214,6 +259,69 @@ class Transaction:
         """一覧表示用：科目が1つならその名前、複数なら「〇〇 ほか」。"""
         names = list(dict.fromkeys(ln.account.name for ln in self.lines))
         return names[0] if len(names) == 1 else f"{names[0]} ほか{len(names) - 1}科目"
+
+
+@dataclass
+class AssetDraft:
+    """保存前の固定資産。"""
+
+    name: str
+    acquired_date: date
+    cost: int
+    method: dep.Method
+    useful_life: int | None = None
+    start_date: date | None = None  # 省略時は取得日
+    business_ratio: int = 100
+    quantity: str = ""
+    disposed_date: date | None = None
+    transaction_id: int | None = None
+    memo: str = ""
+
+    def spec(self) -> dep.AssetSpec:
+        return dep.AssetSpec(
+            cost=self.cost,
+            start_date=self.start_date or self.acquired_date,
+            method=self.method,
+            useful_life=self.useful_life if self.method is dep.Method.STRAIGHT else None,
+            business_ratio=self.business_ratio,
+            disposed_date=self.disposed_date,
+        )
+
+
+@dataclass(frozen=True)
+class FixedAsset:
+    id: int
+    name: str
+    quantity: str
+    acquired_date: date
+    start_date: date
+    cost: int
+    method: dep.Method
+    useful_life: int | None
+    business_ratio: int
+    disposed_date: date | None
+    transaction_id: int | None
+    memo: str
+
+    def spec(self) -> dep.AssetSpec:
+        return dep.AssetSpec(self.cost, self.start_date, self.method, self.useful_life,
+                             self.business_ratio, self.disposed_date)
+
+    def schedule(self, until_year: int | None = None) -> list[dep.YearRow]:
+        return dep.schedule(self.spec(), until_year)
+
+    def for_year(self, year: int) -> dep.YearRow | None:
+        return dep.for_year(self.spec(), year)
+
+
+@dataclass(frozen=True)
+class BreakdownRow:
+    """科目ごとの集計1行。"""
+
+    account: Account
+    amount: int  # 計上額（事業割合を反映）
+    count: int  # 明細の件数（減価償却費は資産の数）
+    share: float  # 経費合計に占める割合（0〜1）
 
 
 def booked_amount(amount: int, business_ratio: int) -> int:
@@ -274,12 +382,15 @@ class Ledger:
                     [
                         (a.code, a.name, a.category.value, int(a.auto_only), (i + 1) * 10)
                         for i, a in enumerate(DEFAULT_ACCOUNTS)
+                        if a.category is not Category.ASSET  # v1 の制約にない区分は v3 で足す
                     ],
                 )
                 self.conn.execute("PRAGMA user_version = 1")
         if version < 2:
             # テーブルを作り直すため、外部キー検査は止めた状態で行う（呼び出し元で ON にする）
             self.conn.executescript("BEGIN;" + _MIGRATE_V1_TO_V2 + "PRAGMA user_version = 2; COMMIT;")
+        if version < 3:
+            self.conn.executescript("BEGIN;" + _MIGRATE_V2_TO_V3 + "PRAGMA user_version = 3; COMMIT;")
 
     # ---------------------------------------------------------------- accounts
     def accounts(self, kind: Kind | None = None, *, include_auto: bool = True) -> list[Account]:
@@ -580,13 +691,168 @@ class Ledger:
             stamp = datetime.now().strftime("%Y%m%d%H%M%S")
             shutil.move(str(src), removed / f"{stamp}-{src.name}")
 
+    # ---------------------------------------------------------------- assets
+    def assets(self, year: int | None = None) -> list[FixedAsset]:
+        """固定資産の一覧。year を渡すと、その年に台帳に載る（償却が残っている・その年に使い始めた）資産だけ。"""
+        rows = self.conn.execute(
+            "SELECT * FROM fixed_assets ORDER BY start_date, id"
+        ).fetchall()
+        result = [self._asset(r) for r in rows]
+        if year is not None:
+            result = [a for a in result if a.for_year(year) is not None]
+        return result
+
+    def asset(self, asset_id: int) -> FixedAsset:
+        row = self.conn.execute("SELECT * FROM fixed_assets WHERE id = ?", (asset_id,)).fetchone()
+        if row is None:
+            raise LedgerError(f"固定資産が見つかりません（id={asset_id}）")
+        return self._asset(row)
+
+    def add_asset(self, draft: AssetDraft) -> int:
+        self._validate_asset(draft)
+        now = _now()
+        with self.conn:
+            cur = self.conn.execute(
+                "INSERT INTO fixed_assets (name, quantity, acquired_date, start_date, cost, method,"
+                " useful_life, business_ratio, disposed_date, transaction_id, memo, created_at,"
+                " updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (*self._asset_values(draft), now, now),
+            )
+        return cur.lastrowid
+
+    def update_asset(self, asset_id: int, draft: AssetDraft) -> None:
+        self.asset(asset_id)
+        self._validate_asset(draft)
+        with self.conn:
+            self.conn.execute(
+                "UPDATE fixed_assets SET name = ?, quantity = ?, acquired_date = ?, start_date = ?,"
+                " cost = ?, method = ?, useful_life = ?, business_ratio = ?, disposed_date = ?,"
+                " transaction_id = ?, memo = ?, updated_at = ? WHERE id = ?",
+                (*self._asset_values(draft), _now(), asset_id),
+            )
+
+    def delete_asset(self, asset_id: int) -> None:
+        self.asset(asset_id)
+        with self.conn:
+            self.conn.execute("DELETE FROM fixed_assets WHERE id = ?", (asset_id,))
+
+    def asset_purchases(self, *, unregistered_only: bool = True) -> list[tuple[Transaction, int]]:
+        """「固定資産の購入」の明細を含む取引と、その明細の金額の合計。
+
+        unregistered_only のときは、まだ台帳に登録した資産の取得価額の合計が届いていない取引だけ。
+        """
+        rows = self.conn.execute(
+            "SELECT l.transaction_id AS tx_id, SUM(l.amount) AS amount"
+            " FROM transaction_lines l JOIN accounts a ON a.id = l.account_id"
+            " WHERE a.category = 'asset' GROUP BY l.transaction_id"
+        ).fetchall()
+        result = []
+        for r in rows:
+            registered = self.conn.execute(
+                "SELECT COALESCE(SUM(cost), 0) FROM fixed_assets WHERE transaction_id = ?",
+                (r["tx_id"],),
+            ).fetchone()[0]
+            if unregistered_only and registered >= r["amount"]:
+                continue
+            result.append((self.transaction(r["tx_id"]), r["amount"] - registered))
+        result.sort(key=lambda x: (x[0].tx_date, x[0].id))
+        return result
+
+    def _validate_asset(self, d: AssetDraft) -> None:
+        if not d.name.strip():
+            raise LedgerError("資産の名称を入力してください。")
+        if d.start_date is not None and d.start_date < d.acquired_date:
+            raise LedgerError("使い始めた日は取得日以降にしてください。")
+        try:
+            dep.validate(d.spec())
+        except ValueError as e:
+            raise LedgerError(str(e)) from e
+        if d.transaction_id is not None:
+            tx = self.transaction(d.transaction_id)
+            if tx.kind is not Kind.EXPENSE:
+                raise LedgerError("購入取引には支出の取引を選んでください。")
+
+    @staticmethod
+    def _asset_values(d: AssetDraft) -> tuple:
+        return (
+            d.name.strip(),
+            d.quantity.strip(),
+            d.acquired_date.isoformat(),
+            (d.start_date or d.acquired_date).isoformat(),
+            d.cost,
+            d.method.value,
+            d.useful_life if d.method is dep.Method.STRAIGHT else None,
+            d.business_ratio,
+            d.disposed_date.isoformat() if d.disposed_date else None,
+            d.transaction_id,
+            d.memo.strip(),
+        )
+
+    @staticmethod
+    def _asset(r: sqlite3.Row) -> FixedAsset:
+        return FixedAsset(
+            id=r["id"],
+            name=r["name"],
+            quantity=r["quantity"],
+            acquired_date=date.fromisoformat(r["acquired_date"]),
+            start_date=date.fromisoformat(r["start_date"]),
+            cost=r["cost"],
+            method=dep.Method(r["method"]),
+            useful_life=r["useful_life"],
+            business_ratio=r["business_ratio"],
+            disposed_date=date.fromisoformat(r["disposed_date"]) if r["disposed_date"] else None,
+            transaction_id=r["transaction_id"],
+            memo=r["memo"],
+        )
+
+    def depreciation_total(self, year: int) -> int:
+        """その年の減価償却費（必要経費算入額）の合計。"""
+        return sum(row.expensed for a in self.assets() if (row := a.for_year(year)) is not None)
+
     # ----------------------------------------------------------------- totals
     def totals(self, year: int) -> dict[str, int]:
-        """年分の収入・支出の合計（事業割合を反映した計上額）。"""
-        result = {"income": 0, "expense": 0, "count": 0, "missing_evidence": 0}
+        """年分の合計（事業割合を反映した計上額）。
+
+        expense には固定資産の購入を含めず、代わりに減価償却費（depreciation）を含める。
+        asset_purchases は固定資産の購入額（参考）。
+        """
+        result = {"income": 0, "expense": 0, "depreciation": 0, "asset_purchases": 0,
+                  "count": 0, "missing_evidence": 0}
         for tx in self.transactions(year):
-            result[tx.kind.value] += tx.booked_amount
+            for ln in tx.lines:
+                if ln.account.category is Category.INCOME:
+                    result["income"] += ln.booked_amount
+                elif ln.account.category is Category.ASSET:
+                    result["asset_purchases"] += ln.amount
+                else:
+                    result["expense"] += ln.booked_amount
             result["count"] += 1
             if tx.evidence is None:
                 result["missing_evidence"] += 1
+        result["depreciation"] = self.depreciation_total(year)
+        result["expense"] += result["depreciation"]
         return result
+
+    def breakdown(self, year: int, kind: Kind = Kind.EXPENSE) -> list[BreakdownRow]:
+        """科目ごとの計上額。経費は収支内訳書の並び順で、減価償却費を含む。金額0の科目は除く。"""
+        amounts: dict[int, int] = {}
+        counts: dict[int, int] = {}
+        for tx in self.transactions(year):
+            for ln in tx.lines:
+                if ln.account.category is Category.ASSET or not kind.allows(ln.account.category):
+                    continue
+                amounts[ln.account.id] = amounts.get(ln.account.id, 0) + ln.booked_amount
+                counts[ln.account.id] = counts.get(ln.account.id, 0) + 1
+        if kind is Kind.EXPENSE:
+            depr = [a for a in self.assets() if a.for_year(year) is not None]
+            dep_account = next(a for a in self.accounts() if a.code == "depreciation")
+            total_dep = sum(a.for_year(year).expensed for a in depr)
+            if total_dep:
+                amounts[dep_account.id] = total_dep
+                counts[dep_account.id] = len(depr)
+        grand = sum(amounts.values())
+        rows = []
+        for a in self.accounts(kind):
+            if amounts.get(a.id):
+                rows.append(BreakdownRow(a, amounts[a.id], counts[a.id], amounts[a.id] / grand))
+        return rows

@@ -6,6 +6,7 @@ from PySide6.QtCore import QAbstractTableModel, QModelIndex, QSortFilterProxyMod
 from PySide6.QtGui import QAction, QDesktopServices, QKeySequence
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QButtonGroup,
     QComboBox,
     QFrame,
     QHBoxLayout,
@@ -23,6 +24,8 @@ from PySide6.QtWidgets import (
 
 from taxreturn.core.accounts import Category, Kind
 from taxreturn.core.ledger import Ledger, LedgerError, Transaction
+from taxreturn.ui.assets_page import AssetsPage
+from taxreturn.ui.breakdown_page import BreakdownPage
 from taxreturn.ui.transaction_dialog import TransactionDialog
 from taxreturn.ui.widgets import Card, PillDelegate, Segment, StatCard, button, label
 
@@ -71,7 +74,7 @@ class TransactionTableModel(QAbstractTableModel):
                 (f"［{n}品目］" if n > 1 else "") + tx.description,
                 tx.counterparty,
                 f"¥{tx.total:,}",
-                f"¥{tx.booked_amount:,}" + ("  (按分)" if tx.booked_amount != tx.total else ""),
+                booked_text(tx),
                 tx.evidence.original_name if tx.evidence else "未添付",
             )[col]
         if role == SORT_ROLE:
@@ -95,6 +98,9 @@ class TransactionTableModel(QAbstractTableModel):
         if role == Qt.ToolTipRole:
             if col == 4:
                 return tx.counterparty or None
+            if col == 6 and tx.asset_amount:
+                return (f"固定資産の購入 ¥{tx.asset_amount:,} は経費に入れず、"
+                        "固定資産台帳で減価償却します。\n\n" + lines_tooltip(tx))
             if col in (2, 3, 6) and (len(tx.lines) > 1 or tx.booked_amount != tx.total):
                 return lines_tooltip(tx)
             if col == 3:
@@ -102,6 +108,16 @@ class TransactionTableModel(QAbstractTableModel):
         if role == Qt.UserRole:
             return tx
         return None
+
+
+def booked_text(tx: Transaction) -> str:
+    """計上額の表示。按分や固定資産の購入があれば添え書きする。"""
+    text = f"¥{tx.booked_amount:,}"
+    if tx.asset_amount:
+        return text + "  (資産)"
+    if tx.booked_amount != tx.total:
+        return text + "  (按分)"
+    return text
 
 
 def lines_tooltip(tx: Transaction) -> str:
@@ -163,22 +179,28 @@ class Sidebar(QFrame):
         lay.addWidget(label("TaxReturn", "brand"))
         lay.addWidget(label("白色申告", "brandSub"))
 
-        def nav(text: str, *, active: bool = False, soon: str = "") -> None:
+        self.group = QButtonGroup(self)
+        self.group.setExclusive(True)
+
+        def nav(text: str, page: int | None, *, soon: str = "") -> None:
             b = button(text)
             b.setObjectName("navButton")
             b.setCheckable(True)
-            b.setChecked(active)
-            if soon:
+            if page is None:
                 b.setEnabled(False)
                 b.setToolTip(soon)
+            else:
+                self.group.addButton(b, page)
             lay.addWidget(b)
 
         lay.addWidget(label("帳簿", "navSection"))
-        nav("取引", active=True)
-        nav("固定資産", soon="ステップ2で追加予定")
+        nav("取引", MainWindow.PAGE_TRANSACTIONS)
+        nav("固定資産", MainWindow.PAGE_ASSETS)
         lay.addWidget(label("集計・申告", "navSection"))
-        nav("経費の内訳", soon="ステップ2で追加予定")
-        nav("収支内訳書", soon="ステップ3で追加予定")
+        nav("経費の内訳", MainWindow.PAGE_BREAKDOWN)
+        nav("収支内訳書", None, soon="ステップ3で追加予定")
+        self.group.button(MainWindow.PAGE_TRANSACTIONS).setChecked(True)
+        self.group.idClicked.connect(window.set_page)
         lay.addStretch(1)
 
         for text, slot in (("科目を追加", window.add_account), ("データフォルダを開く", window.open_data_dir)):
@@ -189,6 +211,9 @@ class Sidebar(QFrame):
 
 
 class MainWindow(QMainWindow):
+    PAGE_TRANSACTIONS, PAGE_ASSETS, PAGE_BREAKDOWN = 0, 1, 2
+    PAGE_TITLES = ("取引", "固定資産", "経費の内訳")
+
     def __init__(self, ledger: Ledger):
         super().__init__()
         self.ledger = ledger
@@ -206,7 +231,7 @@ class MainWindow(QMainWindow):
         self.year_combo = QComboBox()
         self.year_combo.setMinimumWidth(120)
         self.add_button = button("＋  取引を追加", "primary", tooltip="Ctrl+N")
-        self.add_button.clicked.connect(self.add_transaction)
+        self.add_button.clicked.connect(self._add_on_page)
         header = QHBoxLayout()
         header.addLayout(heading, 1)
         header.addWidget(self.year_combo)
@@ -215,8 +240,8 @@ class MainWindow(QMainWindow):
 
         # ---- サマリーカード
         self.income_card = StatCard("収入合計", "income")
-        self.expense_card = StatCard("支出合計", "expense", "事業割合を反映した計上額")
-        self.net_card = StatCard("差引金額", None, "減価償却前の目安")
+        self.expense_card = StatCard("経費合計", "expense", "事業割合を反映した計上額")
+        self.net_card = StatCard("差引金額", None, "収入 − 経費（所得の目安）")
         self.evidence_card = StatCard("証憑の添付", None)
         cards = QHBoxLayout()
         cards.setSpacing(14)
@@ -301,24 +326,36 @@ class MainWindow(QMainWindow):
         page_lay = QVBoxLayout(page)
         page_lay.setContentsMargins(28, 24, 28, 24)
         page_lay.setSpacing(18)
+        tx_page = QWidget()
+        tx_lay = QVBoxLayout(tx_page)
+        tx_lay.setContentsMargins(0, 0, 0, 0)
+        tx_lay.setSpacing(18)
+        tx_lay.addLayout(cards)
+        tx_lay.addWidget(list_card, 1)
+        self.assets_page = AssetsPage(ledger)
+        self.breakdown_page = BreakdownPage(ledger)
+        self.pages = QStackedWidget()
+        for w in (tx_page, self.assets_page, self.breakdown_page):
+            self.pages.addWidget(w)
+
         page_lay.addLayout(header)
-        page_lay.addLayout(cards)
-        page_lay.addWidget(list_card, 1)
+        page_lay.addWidget(self.pages, 1)
 
         root = QWidget()
         root_lay = QHBoxLayout(root)
         root_lay.setContentsMargins(0, 0, 0, 0)
         root_lay.setSpacing(0)
-        root_lay.addWidget(Sidebar(self))
+        self.sidebar = Sidebar(self)
+        root_lay.addWidget(self.sidebar)
         root_lay.addWidget(page, 1)
         self.setCentralWidget(root)
 
         self._build_shortcuts()
         self._reload_years()
-        self.year_combo.currentIndexChanged.connect(lambda _: self.refresh())
+        self.year_combo.currentIndexChanged.connect(lambda _: self.refresh_all())
         self.search.textChanged.connect(lambda s: self._apply_filter(text=s))
         self.kind_segment.changed.connect(lambda k: self._apply_filter(kind=k))
-        self.refresh()
+        self.set_page(self.PAGE_TRANSACTIONS)
 
     # ---------------------------------------------------------------- actions
     def _build_shortcuts(self) -> None:
@@ -351,6 +388,35 @@ class MainWindow(QMainWindow):
         menu.exec(self.table.viewport().mapToGlobal(pos))
 
     # ------------------------------------------------------------------ data
+    def set_page(self, page: int) -> None:
+        self.pages.setCurrentIndex(page)
+        btn = self.sidebar.group.button(page)
+        if btn is not None and not btn.isChecked():
+            btn.setChecked(True)
+        self.title.setText(self.PAGE_TITLES[page])
+        self.add_button.setVisible(page != self.PAGE_BREAKDOWN)
+        self.add_button.setText("＋  資産を登録" if page == self.PAGE_ASSETS else "＋  取引を追加")
+        self.refresh_all()
+
+    def _add_on_page(self) -> None:
+        if self.pages.currentIndex() == self.PAGE_ASSETS:
+            self.assets_page.add()
+        else:
+            self.add_transaction()
+
+    def refresh_all(self, select_id: int | None = None) -> None:
+        """年分の切り替えや保存のあとに、すべての画面を最新にする。"""
+        self.refresh(select_id)
+        year = self.current_year()
+        self.assets_page.refresh(year)
+        self.breakdown_page.refresh(year)
+        page = self.pages.currentIndex()
+        if page == self.PAGE_ASSETS:
+            n = len(self.ledger.assets(year))
+            self.subtitle.setText(f"{year}年分の減価償却 ・ {n} 件")
+        elif page == self.PAGE_BREAKDOWN:
+            self.subtitle.setText(f"{year}年分の経費を科目ごとに集計")
+
     def current_year(self) -> int:
         return self.year_combo.currentData()
 
@@ -370,7 +436,10 @@ class MainWindow(QMainWindow):
         t = self.ledger.totals(year)
         self.subtitle.setText(f"{year}年分の帳簿 ・ {t['count']} 件")
         self.income_card.set(f"¥{t['income']:,}")
-        self.expense_card.set(f"¥{t['expense']:,}")
+        self.expense_card.set(
+            f"¥{t['expense']:,}",
+            f"減価償却費 ¥{t['depreciation']:,} を含む" if t["depreciation"] else "事業割合を反映した計上額",
+        )
         net = t["income"] - t["expense"]
         self.net_card.set(f"¥{net:,}", tone="income" if net >= 0 else "expense")
         attached = t["count"] - t["missing_evidence"]
@@ -424,7 +493,21 @@ class MainWindow(QMainWindow):
             return
         year = self.ledger.transaction(tx_id).tx_date.year
         self._reload_years(select=year)
-        self.refresh(select_id=tx_id)
+        self.refresh_all(select_id=tx_id)
+        self._offer_asset_registration(tx_id)
+
+    def _offer_asset_registration(self, tx_id: int) -> None:
+        """「固定資産の購入」を含む取引を保存したら、台帳への登録を勧める。"""
+        if not any(t.id == tx_id for t, _ in self.ledger.asset_purchases()):
+            return
+        ans = QMessageBox.question(
+            self, "固定資産の登録",
+            "この取引には「固定資産の購入」が含まれています。\n"
+            "固定資産台帳に登録して、減価償却の計算を始めますか？",
+        )
+        if ans == QMessageBox.Yes:
+            self.set_page(self.PAGE_ASSETS)
+            self.assets_page.add(tx_id)
 
     def delete_selected(self) -> None:
         tx = self.selected()
@@ -436,7 +519,7 @@ class MainWindow(QMainWindow):
         if QMessageBox.question(self, "取引の削除", msg) != QMessageBox.Yes:
             return
         self.ledger.delete_transaction(tx.id)
-        self.refresh()
+        self.refresh_all()
 
     def open_selected_evidence(self) -> None:
         tx = self.selected()
