@@ -23,7 +23,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from taxreturn.core.accounts import Kind
+from taxreturn.core.accounts import Category, Kind
+from taxreturn.core.depreciation import SMALL_ASSET_LIMIT
 from taxreturn.core.ledger import (
     Ledger,
     LedgerError,
@@ -95,6 +96,7 @@ class LineRow(QWidget):
         self.reload_accounts(kind)
         self.amount_spin.valueChanged.connect(self._on_change)
         self.ratio_spin.valueChanged.connect(self._on_change)
+        self.account_combo.currentIndexChanged.connect(lambda _: self.changed.emit())
         self._on_change()
 
     def reload_accounts(self, kind: Kind) -> None:
@@ -113,6 +115,10 @@ class LineRow(QWidget):
 
     def booked(self) -> int:
         return booked_amount(self.amount_spin.value(), self.ratio_spin.value())
+
+    def is_asset(self) -> bool:
+        a = self.account_combo.currentData()
+        return a is not None and self.ledger.account(a).category is Category.ASSET
 
     def _on_change(self) -> None:
         self.booked_label.setText(f"¥{self.booked():,}")
@@ -199,6 +205,10 @@ class TransactionDialog(QDialog):
         self.single_hint = label(
             "品目ごとに科目や事業割合を分けたいときは「＋ 明細を追加」で分けます。", "cardHint"
         )
+        self.asset_hint = label("", "statusChip")
+        self.asset_hint.setProperty("tone", "warn")
+        self.asset_hint.setWordWrap(True)
+        self.asset_hint.setVisible(False)
         self.booked_total_label = label("", "sectionTitle")
         booked_row = QHBoxLayout()
         booked_row.setContentsMargins(0, 4, W_REMOVE + 8, 0)
@@ -242,6 +252,7 @@ class TransactionDialog(QDialog):
         layout.addWidget(self.column_head)
         layout.addLayout(self.lines_box)
         layout.addLayout(booked_row)
+        layout.addWidget(self.asset_hint)
         layout.addSpacing(10)
         layout.addLayout(_field("メモ", self.memo_edit))
         layout.addSpacing(10)
@@ -338,7 +349,24 @@ class TransactionDialog(QDialog):
         if self.rows:
             self.rows[0].amount_spin.setValue(self.total_spin.value())
 
+    def _refresh_asset_hint(self) -> None:
+        """「固定資産の購入」の使い方を案内する。"""
+        asset_rows = [r for r in self.rows if r.is_asset()]
+        if not asset_rows:
+            self.asset_hint.setVisible(False)
+            return
+        small = [r for r in asset_rows if 0 < r.amount_spin.value() < SMALL_ASSET_LIMIT]
+        if small:
+            text = ("10万円未満の品物は少額減価償却資産として、買った年に全額を経費にできます。"
+                    "科目は「消耗品費」などを選ぶのが一般的です。")
+        else:
+            text = ("「固定資産の購入」は経費に入りません。保存後に固定資産台帳へ登録すると、"
+                    "耐用年数に分けて減価償却費として経費になります。")
+        self.asset_hint.setText(text)
+        self.asset_hint.setVisible(True)
+
     def _refresh_status(self) -> None:
+        self._refresh_asset_hint()
         booked = sum(r.booked() for r in self.rows)
         self.booked_total_label.setText(f"¥{booked:,}")
         if self._single():

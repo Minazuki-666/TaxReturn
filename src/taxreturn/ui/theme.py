@@ -137,6 +137,8 @@ QToolTip {{ background: {t.text}; color: {t.surface}; border: none; padding: 6px
 
 /* ---- カード ---- */
 #card {{ background: {t.surface}; border: 1px solid {t.border}; border-radius: 12px; }}
+#notice {{ background: {t.warn_soft}; border: 1px solid {t.warn}; border-radius: 12px; }}
+#notice QLabel {{ color: {t.text}; }}
 #cardLabel {{ color: {t.muted}; font-size: 12px; }}
 #cardValue {{ font-size: 22px; font-weight: 700; }}
 #cardValue[tone="income"] {{ color: {t.income}; }}

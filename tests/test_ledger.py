@@ -36,7 +36,8 @@ def draft(ledger, code="supplies", amount=1100, **kw):
 def test_default_accounts_follow_form_order(ledger):
     names = [a.name for a in ledger.accounts()]
     assert names[0] == "売上（収入）金額"
-    assert names[-1] == "雑費"
+    assert names[-2] == "雑費"
+    assert names[-1] == "固定資産の購入"
     assert "減価償却費" in names
     assert "減価償却費" not in [a.name for a in ledger.accounts(include_auto=False)]
 
@@ -45,7 +46,7 @@ def test_kind_filters_accounts(ledger):
     income = {a.category for a in ledger.accounts(Kind.INCOME)}
     expense = {a.category for a in ledger.accounts(Kind.EXPENSE)}
     assert income == {Category.INCOME}
-    assert expense == {Category.COST, Category.EXPENSE}
+    assert expense == {Category.COST, Category.EXPENSE, Category.ASSET}
 
 
 def test_add_and_read_transaction(ledger):
@@ -150,7 +151,8 @@ def test_totals(ledger, receipt):
     ledger.add_transaction(draft(ledger, "communication", amount=8_000, business_ratio=50))
     ledger.add_transaction(draft(ledger, amount=2_000), evidence_file=receipt())
     t = ledger.totals(2026)
-    assert t == {"income": 100_000, "expense": 6_000, "count": 3, "missing_evidence": 2}
+    assert t == {"income": 100_000, "expense": 6_000, "depreciation": 0, "asset_purchases": 0,
+                 "count": 3, "missing_evidence": 2}
 
 
 def test_custom_account_sorted_before_misc(ledger):
@@ -168,7 +170,7 @@ def test_reopen_keeps_data(tmp_path):
     lg.close()
     lg2 = Ledger(tmp_path)
     assert lg2.transaction(tx_id).total == 1100
-    assert len(lg2.accounts()) == 22
+    assert len(lg2.accounts()) == 23
     lg2.close()
 
 
@@ -263,4 +265,6 @@ def test_migrates_v1_database(tmp_path):
     ]
     assert tx.evidence is not None and tx.evidence.sha256 == "abc"
     assert lg.conn.execute("PRAGMA foreign_key_check").fetchall() == []
+    assert lg.conn.execute("PRAGMA user_version").fetchone()[0] == 3
+    assert "固定資産の購入" in [a.name for a in lg.accounts()]
     lg.close()
