@@ -1,0 +1,102 @@
+name: build-apps
+
+# Windows（exe）と macOS（.app）の配布用アプリを作る。
+# - タグ v*（例: v0.1.0）を push すると、GitHub の Releases に ZIP / DMG を載せる
+# - それ以外（PR・手動実行）は、Actions の実行結果の Artifacts から取得できる
+on:
+  push:
+    tags: ["v*"]
+  pull_request:
+    paths:
+      - "packaging/**"
+      - ".github/workflows/build-apps.yml"
+      - "pyproject.toml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            label: windows-x64
+          - os: macos-latest        # Apple シリコン（M1 以降）
+            label: macos-arm64
+          - os: macos-15-intel      # Intel Mac
+            label: macos-x64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: 版の名前
+        id: ver
+        shell: bash
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            v="${GITHUB_REF_NAME#v}"
+          else
+            v="$(python -c 'import tomllib;print(tomllib.load(open("pyproject.toml","rb"))["project"]["version"])')-${GITHUB_SHA::7}"
+          fi
+          echo "name=TaxReturn-$v-${{ matrix.label }}" >> "$GITHUB_OUTPUT"
+
+      - run: python -m pip install --upgrade pip
+      - run: pip install . "pyinstaller>=6.11,<7"
+      - run: pyinstaller packaging/taxreturn.spec --noconfirm
+
+      # 同梱漏れ（Qt のプラグイン・PDF・SDK・証明書）がないかを、出来上がったアプリで確かめる
+      - name: 起動確認（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $out = Join-Path $env:RUNNER_TEMP "smoke.txt"
+          $p = Start-Process -FilePath "dist\TaxReturn\TaxReturn.exe" -ArgumentList "--smoke-test", "`"$out`"" -Wait -PassThru
+          Get-Content $out
+          exit $p.ExitCode
+      - name: 起動確認（macOS）
+        if: runner.os == 'macOS'
+        run: |
+          dist/TaxReturn.app/Contents/MacOS/TaxReturn --smoke-test "$RUNNER_TEMP/smoke.txt" || { cat "$RUNNER_TEMP/smoke.txt"; exit 1; }
+          cat "$RUNNER_TEMP/smoke.txt"
+
+      - name: ZIP にまとめる（Windows）
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: Compress-Archive -Path dist\TaxReturn -DestinationPath "${{ steps.ver.outputs.name }}.zip"
+      - name: DMG にまとめる（macOS）
+        if: runner.os == 'macOS'
+        run: |
+          mkdir -p dmg
+          cp -R dist/TaxReturn.app dmg/
+          ln -s /Applications dmg/Applications
+          hdiutil create -volname TaxReturn -srcfolder dmg -ov -format UDZO "${{ steps.ver.outputs.name }}.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.ver.outputs.name }}
+          path: |
+            ${{ steps.ver.outputs.name }}.zip
+            ${{ steps.ver.outputs.name }}.dmg
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: out
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: out/*
+          generate_release_notes: true
