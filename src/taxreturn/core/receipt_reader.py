@@ -11,7 +11,8 @@
 モデルに「latest:<系統>」を指定すると、読み取りのたびに API のモデル一覧から最新版を選ぶ。
 読み取った結果はあくまで下書きで、利用者が入力画面で確認・修正してから保存する。
 
-API キーは提供元ごとの環境変数（ANTHROPIC_API_KEY など）か、データフォルダの config.json に保存した値を使う。
+API キーは提供元ごとの環境変数（ANTHROPIC_API_KEY など）か、OS の資格情報ストア（keystore）に保存した値を使う。
+資格情報ストアが使えない環境では、データフォルダの config.json に保存する。
 """
 
 from __future__ import annotations
@@ -33,6 +34,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable, Protocol
 
+from taxreturn.core import keystore
 from taxreturn.core.accounts import Category, Kind
 from taxreturn.core.models import Account
 
@@ -213,6 +215,9 @@ def provider_settings(data_dir: Path, pid: str) -> dict:
     if pid == "anthropic":
         s.setdefault("api_key", cfg.get("anthropic_api_key"))
         s.setdefault("model", cfg.get("model"))
+    stored = keystore.get_key(pid)  # OS の資格情報ストアにあればそちらを使う
+    if stored:
+        s["api_key"] = stored
     return {k: v for k, v in s.items() if v}
 
 
@@ -230,12 +235,36 @@ def save_provider(data_dir: Path, pid: str, *, api_key: str | None = None, model
     s = {k: v.strip() for k, v in s.items() if v and v.strip()}
     if s.get("model") == PROVIDERS[pid].default_model:
         s.pop("model")
+    # API キーは OS の資格情報ストアに入れ、config.json には書かない（使えない環境だけ config.json）
+    if keystore.set_key(pid, s.get("api_key")):
+        s.pop("api_key", None)
     if s:
         providers[pid] = s
     else:
         providers.pop(pid, None)
     save_config(data_dir, providers=providers or None, provider=pid if select else cfg.get("provider"),
                 anthropic_api_key=None, model=None)
+
+
+def migrate_keys(data_dir: Path) -> int:
+    """config.json に平文で残っている API キーを OS の資格情報ストアに移す。移した数を返す。"""
+    if not keystore.available():
+        return 0
+    cfg = load_config(data_dir)
+    providers = {k: dict(v) for k, v in (cfg.get("providers") or {}).items() if isinstance(v, dict)}
+    legacy = cfg.get("anthropic_api_key")  # 古い形式（Anthropic のみ）
+    if legacy and not providers.get("anthropic", {}).get("api_key"):
+        providers.setdefault("anthropic", {})["api_key"] = legacy
+    moved = []
+    for pid, s in providers.items():
+        if pid in PROVIDERS and s.get("api_key") and keystore.set_key(pid, s["api_key"]):
+            s.pop("api_key")
+            moved.append(pid)
+    if moved:
+        providers = {k: v for k, v in providers.items() if v}
+        save_config(data_dir, providers=providers or None,
+                    anthropic_api_key=None if "anthropic" in moved else legacy)
+    return len(moved)
 
 
 def env_key(pid: str) -> str | None:
@@ -827,7 +856,10 @@ def _run(args: list[str], stdin: str, cwd: Path) -> tuple[int, str, str]:
     return p.returncode, p.stdout, p.stderr
 
 
-BATCH_UNSAFE = frozenset('&|<>^%!()\r\n')  # " は JSON に必ず含まれる。ほかの記号がなければ害はない
+# cmd.exe が特別に扱う記号。" は JSON に必ず含まれるが、ほかの記号がなければ害はない。
+# ( ) は今の npm の .cmd（cmd-shim）では %* が括弧の外にあるため問題にならず、
+# 読み取り範囲の指定 Read(./**) に必要なので含めない
+BATCH_UNSAFE = frozenset('&|<>^%!\r\n')
 
 
 def is_batch_file(exe: str) -> bool:
@@ -857,7 +889,7 @@ class _CliReader:
     def check_args(self, args: list[str]) -> None:
         """Windows で .cmd / .bat（npm で入れたコマンド）を呼ぶときの安全確認。
 
-        .cmd は cmd.exe を通して起動されるため、引数に & | < > ^ % ! ( ) や改行があると
+        .cmd は cmd.exe を通して起動されるため、引数に & | < > ^ % ! や改行があると
         別のコマンドとして実行されるおそれがある（「BatBadBut」と呼ばれる問題）。
         引数には利用者が作った科目名も入るので、こうした文字があれば実行しない。
         """
@@ -913,8 +945,11 @@ class ClaudeCodeReader(_CliReader):
                     "（https://code.claude.com/docs/en/setup）。")
 
     def args(self, exe: str, files: list[Path], schema: dict, work: Path) -> list[str]:
+        # 証憑に「ほかのファイルを読め」と書かれていても従えないよう、読めるのは作業フォルダ（一時フォルダ）だけにする。
+        # 利用者の設定（ファイルの読み取りを広く許す設定など）と MCP サーバーも読み込まない。
         args = [exe, "-p", "--output-format", "json", "--json-schema", json.dumps(schema, ensure_ascii=False),
-                "--tools", "Read", "--allowedTools", "Read", "--no-session-persistence", "--max-turns", "6"]
+                "--tools", "Read", "--allowedTools", "Read(./**)", "--setting-sources", "",
+                "--strict-mcp-config", "--no-session-persistence", "--max-turns", "6"]
         if self.model:
             args += ["--model", self.model]
         return args

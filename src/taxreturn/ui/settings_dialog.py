@@ -21,7 +21,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from taxreturn.core import backup
+from taxreturn.core import backup, keystore
 from taxreturn.core import receipt_reader as rr
 from taxreturn.core.ledger import Ledger
 from taxreturn.ui import app_settings, theme
@@ -143,7 +143,9 @@ class SettingsDialog(QDialog):
         lay.addWidget(label("証憑の読み取り（AI）", "sectionTitle"))
         hint = label(
             "「読み取って入力」は、証憑の画像・PDF を下で選んだ会社の AI に送って読み取ります。"
-            "API の利用料はその会社に支払います。キーはデータフォルダの config.json に保存されます。", "cardHint")
+            "API の利用料はその会社に支払います。"
+            + ("キーは OS の資格情報ストア（Windows の資格情報マネージャー・Mac のキーチェーン）に保存されます。"
+               if keystore.available() else "キーはデータフォルダの config.json に保存されます。"), "cardHint")
         hint.setWordWrap(True)
         lay.addWidget(hint)
         lay.addSpacing(6)
@@ -179,7 +181,9 @@ class SettingsDialog(QDialog):
         lay.addWidget(label("データ", "sectionTitle"))
         dir_hint = label(
             "帳簿と証憑はこのフォルダに保存されます。帳簿や領収書は申告後も5〜7年の保存が必要な場合があるため、"
-            "ときどきバックアップを作成して別の場所（USB メモリやクラウド）に保管してください。", "cardHint")
+            "ときどきバックアップを作成して別の場所（USB メモリやクラウド）に保管してください。"
+            "バックアップは暗号化されないため、BitLocker（Windows）や FileVault（Mac）で暗号化した場所、"
+            "または暗号化に対応したクラウドに置いてください。", "cardHint")
         dir_hint.setWordWrap(True)
         lay.addWidget(dir_hint)
         lay.addWidget(label("保存先", "fieldLabel"))
@@ -256,7 +260,9 @@ class SettingsDialog(QDialog):
                 f"この PC にインストールした {p.command} コマンドで読み取ります。API キーは不要で、"
                 f"{'Claude' if pid == 'claude_code' else 'ChatGPT'} のサブスクリプションの範囲で使えます。"
                 f'事前にターミナルで {p.command} を一度起動してログインしてください'
-                f'（<a href="{p.key_page}">導入方法</a>）。')
+                f'（<a href="{p.key_page}">導入方法</a>）。'
+                + ("<br>※ Codex は、証憑のほかにこの PC のファイルも読める状態で動きます（書き換えはしません）。"
+                   "読み取らせたくないファイルがある PC では、ほかの AI を使ってください。" if pid == "codex" else ""))
         else:
             self.provider_hint.setText(f'API キーは <a href="{p.key_page}">{p.key_page}</a> で発行できます。'
                                        "「最新版（自動）」を選ぶと、読み取りのたびにその系統の最新モデルを使います。"

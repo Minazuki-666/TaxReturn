@@ -15,10 +15,15 @@ ROOT = Path(SPECPATH).parent
 VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
 APP_NAME = "TaxReturn"
 
+from PyInstaller.utils.hooks import collect_submodules, copy_metadata
+
 a = Analysis(
     [str(ROOT / "packaging" / "launcher.py")],
     pathex=[str(ROOT / "src")],
-    hiddenimports=[],
+    # keyring は保存先（Windows 資格情報マネージャー・macOS キーチェーン）をパッケージ情報から探すため、
+    # 部品とパッケージ情報の両方を同梱する
+    hiddenimports=collect_submodules("keyring.backends"),
+    datas=copy_metadata("keyring"),
     excludes=[
         # 使わない大きなライブラリ（入っていても同梱しない）
         "tkinter", "pytest", "pytestqt", "numpy", "IPython",

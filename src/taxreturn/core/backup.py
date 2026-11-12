@@ -56,6 +56,8 @@ def create_backup(ledger: Ledger, dest: Path) -> BackupResult:
             z.writestr("README.txt", (
                 f"TaxReturn のバックアップ（{datetime.now():%Y-%m-%d %H:%M} 作成）\n"
                 "戻すには、このファイルを空のフォルダに展開し、そのフォルダをデータの保存先にしてください。\n"
-                "API キーなどの設定（config.json）は入っていません。\n"))
+                "API キーなどの設定（config.json）は入っていません。\n"
+                "このファイルは暗号化されていません。帳簿と証憑がすべて入っているので、"
+                "暗号化した場所（BitLocker・FileVault など）に保管してください。\n"))
         part.replace(dest)
     return BackupResult(dest, files, dest.stat().st_size)
