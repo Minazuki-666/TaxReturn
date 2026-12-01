@@ -302,7 +302,7 @@ def test_provider_config(tmp_path, monkeypatch):
 def test_provider_model_choices():
     ids = lambda pid: [m for m, _ in rr.PROVIDERS[pid].models]  # noqa: E731
     assert ids("openai")[:3] == ["latest:terra", "latest:sol", "latest:luna"]
-    assert {"gpt-6.1-terra", "gpt-6.1-sol", "gpt-6-luna"} <= set(ids("openai"))
+    assert {"gpt-6.1-terra", "gpt-6.2-sol", "gpt-6-luna"} <= set(ids("openai"))
     assert ids("gemini") == ["gemini-flash-latest", "gemini-flash-lite-latest"]
     assert ids("anthropic")[0] == "latest:sonnet" and rr.DEFAULT_MODEL in ids("anthropic")
     assert ids("claude_code")[0] == "" and ids("codex") == [""]
@@ -345,7 +345,7 @@ def test_resolve_model_uses_cache_and_fallback():
         raise OSError("offline")
 
     model, note = rr.resolve_model("openai", "latest:sol", broken)
-    assert model == "gpt-6.1-sol" and "調べられなかった" in note
+    assert model == "gpt-6.2-sol" and "調べられなかった" in note
     with pytest.raises(rr.ReadError, match="見つかりません"):
         rr.resolve_model("custom", "latest:foo", broken)
 

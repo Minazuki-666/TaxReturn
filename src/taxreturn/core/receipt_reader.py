@@ -177,11 +177,11 @@ PROVIDERS: dict[str, Provider] = {p.id: p for p in (
         ("latest:sol", "Sol の最新版（自動・最上位）"),
         ("latest:luna", "Luna の最新版（自動・速くて安い）"),
         ("gpt-6.1-terra", "GPT-6.1 Terra（固定）"),
-        ("gpt-6.1-sol", "GPT-6.1 Sol（固定）"),
+        ("gpt-6.2-sol", "GPT-6.2 Sol（固定）"),
         ("gpt-6-luna", "GPT-6 Luna（固定）"),
     ), env="OPENAI_API_KEY", base_url="https://api.openai.com/v1", key_hint="sk-…",
         key_page="https://platform.openai.com/api-keys",
-        fallbacks=(("terra", "gpt-6.1-terra"), ("sol", "gpt-6.1-sol"), ("luna", "gpt-6-luna"))),
+        fallbacks=(("terra", "gpt-6.1-terra"), ("sol", "gpt-6.2-sol"), ("luna", "gpt-6-luna"))),
     # -latest は Google が常に最新版へ切り替える別名（https://ai.google.dev/gemini-api/docs/models）
     Provider("gemini", "Google（Gemini）", "gemini-flash-latest", (
         ("gemini-flash-latest", "Gemini Flash（最新版）"),
