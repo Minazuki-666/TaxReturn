@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "taxreturn"
-version = "0.2.0"
+version = "1.1.0"
 description = "個人事業主向けの白色申告（収支内訳書）作成ソフト"
 readme = "README.md"
 requires-python = ">=3.10"

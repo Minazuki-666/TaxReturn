@@ -75,7 +75,13 @@ jobs:
           mkdir -p dmg
           cp -R dist/TaxReturn.app dmg/
           ln -s /Applications dmg/Applications
-          hdiutil create -volname TaxReturn -srcfolder dmg -ov -format UDZO "${{ steps.ver.outputs.name }}.dmg"
+          # ランナーの常駐プロセス（Spotlight など）が一時的にファイルを掴むと
+          # 「hdiutil: create failed - Resource busy」で落ちることがあるので、間をおいて 3 回まで試す
+          for i in 1 2 3; do
+            hdiutil create -volname TaxReturn -srcfolder dmg -ov -format UDZO "${{ steps.ver.outputs.name }}.dmg" && break
+            [ "$i" = 3 ] && exit 1
+            echo "hdiutil に失敗（${i} 回目）。10 秒後にやり直します"; sleep 10
+          done
 
       - uses: actions/upload-artifact@v7
         with:
