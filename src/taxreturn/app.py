@@ -26,9 +26,11 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     from PySide6.QtCore import QTimer
+    from PySide6.QtGui import QIcon
     from PySide6.QtWidgets import QApplication, QMessageBox
 
     from taxreturn.core.ledger import Ledger, LedgerError
+    from taxreturn.resources import APP_ICON
     from taxreturn.core.receipt_reader import load_config, migrate_keys
     from taxreturn.ui import app_settings, theme
     from taxreturn.ui.main_window import MainWindow
@@ -36,6 +38,7 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication(sys.argv[:1])
     app.setApplicationName("TaxReturn")
     app.setOrganizationName("TaxReturn")
+    app.setWindowIcon(QIcon(str(APP_ICON)))  # ウィンドウ・タスクバー・ダイアログのアイコン
     theme.apply(app)
 
     data_dir = args.data_dir or app_settings.saved_data_dir() or default_data_dir()
