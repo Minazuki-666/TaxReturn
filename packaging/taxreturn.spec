@@ -14,6 +14,7 @@ from pathlib import Path
 ROOT = Path(SPECPATH).parent
 VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["project"]["version"]
 APP_NAME = "TaxReturn"
+ICONS = ROOT / "packaging" / "icons"  # tools/make_icons.py で SVG 原本から作る
 
 from PyInstaller.utils.hooks import collect_submodules, copy_metadata
 
@@ -23,7 +24,10 @@ a = Analysis(
     # keyring は保存先（Windows 資格情報マネージャー・macOS キーチェーン）をパッケージ情報から探すため、
     # 部品とパッケージ情報の両方を同梱する
     hiddenimports=collect_submodules("keyring.backends"),
-    datas=copy_metadata("keyring"),
+    datas=copy_metadata("keyring") + [
+        # ウィンドウのアイコン（taxreturn.resources が実行時に読む）
+        (str(ROOT / "src" / "taxreturn" / "resources" / "app-icon.png"), "taxreturn/resources"),
+    ],
     excludes=[
         # 使わない大きなライブラリ（入っていても同梱しない）
         "tkinter", "pytest", "pytestqt", "numpy", "IPython",
@@ -66,6 +70,7 @@ exe = EXE(
     upx=False,
     argv_emulation=False,
     version=windows_version_info() if sys.platform == "win32" else None,
+    icon=str(ICONS / "app-icon.ico"),  # exe とエクスプローラーでの見た目（macOS では使われない）
 )
 coll = COLLECT(exe, a.binaries, a.datas, name=APP_NAME, upx=False)
 
@@ -73,6 +78,7 @@ if sys.platform == "darwin":
     app = BUNDLE(
         coll,
         name=f"{APP_NAME}.app",
+        icon=str(ICONS / "app-icon.icns"),
         bundle_identifier="io.github.minazuki-666.taxreturn",
         version=VERSION,
         info_plist={

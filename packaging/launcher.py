@@ -4,7 +4,7 @@ PyInstaller でまとめたアプリは、コンソールのない画面アプ�
 起動に失敗してもエラーが見えないため、エラー内容をログに書き、ダイアログで知らせる。
 
 ``--smoke-test 結果ファイル`` を付けると、画面は出さずに同梱物（Qt のプラグイン・
-PDF 読み込み・AI の SDK・証明書）がそろっているかを確かめて終了する（CI 用）。
+PDF 読み込み・AI の SDK・証明書・アイコン）がそろっているかを確かめて終了する（CI 用）。
 """
 
 from __future__ import annotations
@@ -74,6 +74,12 @@ def smoke_test() -> list[str]:
     for fmt in ("jpeg", "png", "webp", "svg"):  # svg は画面の ▼・✓ の印
         if fmt not in formats:
             problems.append(f"画像形式 {fmt} を読めません（Qt のプラグイン不足）")
+    # アプリのアイコン（同梱漏れだとウィンドウが既定のアイコンになる）
+    from taxreturn.resources import APP_ICON
+
+    if QImage(str(APP_ICON)).isNull():
+        problems.append(f"アプリのアイコンを読めません: {APP_ICON}")
+
     image = QImage(64, 64, QImage.Format_RGB32)
     image.fill(0xFFFFFF)
     buf = QByteArray()
