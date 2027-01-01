@@ -38,11 +38,13 @@ from taxreturn.core import keystore
 from taxreturn.core.accounts import Category, Kind
 from taxreturn.core.models import Account
 
-# 2026-11 の比較で正答率・速さ・費用の釣り合いが最もよかった。最新版を選べなかったときにも使う
-DEFAULT_MODEL = "claude-sonnet-5-5"
+# 2026-11 の比較で正答率・速さ・費用の釣り合いが最もよかった Sonnet の系統。最新版を選べなかったときにも使う
+# （2027-01 に同じ料金の Sonnet 5.6 へ更新。https://platform.claude.com/docs/en/about-claude/pricing ）
+DEFAULT_MODEL = "claude-sonnet-5-6"
 LATEST = "latest:"  # 「latest:sonnet」のように書くと、その系統の最新版を自動で選ぶ
 # サーバー側のフォールバック（fallbacks: "default"）を受け付けるモデル
-FALLBACK_MODELS = frozenset({"claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-1"})
+FALLBACK_MODELS = frozenset({"claude-opus-5-6", "claude-opus-5-5", "claude-sonnet-5-6", "claude-sonnet-5-5",
+                             "claude-fable-5-2", "claude-fable-5-1"})
 IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png",
                ".gif": "image/gif", ".webp": "image/webp"}
 PDF_TYPE = "application/pdf"
@@ -166,11 +168,11 @@ PROVIDERS: dict[str, Provider] = {p.id: p for p in (
         ("latest:sonnet", "Sonnet の最新版（自動）"),
         ("latest:opus", "Opus の最新版（自動）"),
         ("latest:haiku", "Haiku の最新版（自動）"),
-        ("claude-sonnet-5-5", "Claude Sonnet 5.5（固定）"),
-        ("claude-opus-5-5", "Claude Opus 5.5（固定）"),
+        ("claude-sonnet-5-6", "Claude Sonnet 5.6（固定）"),
+        ("claude-opus-5-6", "Claude Opus 5.6（固定）"),
         ("claude-haiku-5-5", "Claude Haiku 5.5（固定）"),
     ), env="ANTHROPIC_API_KEY", key_hint="sk-ant-…", key_page="https://console.anthropic.com",
-        fallbacks=(("sonnet", "claude-sonnet-5-5"), ("opus", "claude-opus-5-5"), ("haiku", "claude-haiku-5-5"))),
+        fallbacks=(("sonnet", "claude-sonnet-5-6"), ("opus", "claude-opus-5-6"), ("haiku", "claude-haiku-5-5"))),
     # OpenAI のモデル ID は https://developers.openai.com/api/docs/models の各モデルのページによる
     Provider("openai", "OpenAI（API）", "latest:terra", (
         ("latest:terra", "Terra の最新版（自動・バランス）"),
@@ -674,6 +676,9 @@ class ClaudeReceiptReader:
 
         if response.stop_reason == "refusal":
             raise ReadError("この証憑は読み取れませんでした。手で入力してください。")
+        if response.stop_reason == "schema_enforcement_failed":
+            # Sonnet 5.6・Opus 5.6 以降は、出力が JSON スキーマに合わなかったときにこの理由で止まる（やり直せば通ることがある）
+            raise ReadError("読み取り結果が決まった形になりませんでした。もう一度試してください。")
         if response.stop_reason == "max_tokens":
             raise ReadError("読み取り結果が長すぎて途中で切れました。明細の少ない証憑で試してください。")
         self.last_usage = getattr(response, "usage", None)  # 評価用：使ったトークン数

@@ -2,6 +2,10 @@
 
 欄番号は国税庁「令和7年分 収支内訳書（一般用）」の様式・書き方に合わせている。
   https://www.nta.go.jp/taxes/shiraberu/shinkoku/tebiki/2025/pdf/034.pdf
+令和8年分の様式（【令和８年分以降用】）でも 1ページ目の欄番号①〜㉑と科目の並びは変わらない（2027-01 確認）。
+  様式 https://www.nta.go.jp/taxes/shiraberu/shinkoku/yoshiki/01/shinkokusho/pdf/r08/05.pdf
+  書き方 https://www.nta.go.jp/taxes/shiraberu/shinkoku/tebiki/2026/pdf/034.pdf
+  変わった点：2ページ目の売上先・仕入先の明細が各4行→3行、「新たに届出を行う事項」欄（廃業・評価方法の届出など）の追加。
 様式は年分ごとに改訂されることがあるため、提出前に必ずその年分の様式と照らし合わせること。
 
 1ページ目
