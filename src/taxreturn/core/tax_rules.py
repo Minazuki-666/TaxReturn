@@ -9,6 +9,8 @@
              確定申告の手引き 給与所得の計算 https://www.nta.go.jp/taxes/shiraberu/shinkoku/tebiki/2025/03/order2/3-2_06.htm
   令和8・9年分 国税庁「令和8年分 年末調整のしかた」Ⅰ 昨年と比べて変わった点
              https://www.nta.go.jp/publication/pamph/gensen/nencho2026/pdf/102.pdf
+             確定申告の手引き 給与所得の計算 https://www.nta.go.jp/taxes/shiraberu/shinkoku/tebiki/2026/03/order2/3-2_06.htm
+  令和10年分以後は最低保障額が69万円になり、年調表の一部が計算式になる予定（未収録）。
 """
 
 from __future__ import annotations
@@ -50,9 +52,13 @@ def salary_income(year: int, revenue: int) -> int:
         return 0  # 別表第五：65万1千円未満（令和8・9年分は74万1千円未満）は0円
     if a < r.salary_min_until:
         income = a - r.salary_min_deduction
-        if r.salary_min_until == 2_200_000 and a >= 2_191_000:
-            # 令和8・9年分の特例：219万1千円〜220万円未満は表の刻みに合わせる（145.1万〜145.6万円）
-            income = max(1_451_000, a // 4000 * 4000 - r.salary_min_deduction)
+        if r.salary_min_until == 2_200_000:
+            # 令和8・9年分の特例（措法29の4）：219万1千円以上 220万円未満は次の定額
+            #   219.1万〜219.3万円未満 145.1万円 / 219.3万〜219.6万円未満 145.3万円 / 219.6万〜220万円未満 145.6万円
+            #   出典：国税庁「令和8年分 年末調整のしかた」3ページ ⑵ハ、確定申告の手引き「給与所得」
+            for lower, fixed in ((2_196_000, 1_456_000), (2_193_000, 1_453_000), (2_191_000, 1_451_000)):
+                if a >= lower:
+                    return fixed
         return max(income, 0)
     b = a // 4 // 1000 * 1000
     if a < 3_600_000:
