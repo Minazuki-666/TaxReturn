@@ -2,9 +2,9 @@
 
     export ANTHROPIC_API_KEY=sk-ant-...
     python tools/receipt_eval/run_eval.py                      # 3モデル × 同梱サンプル × 1回
-    python tools/receipt_eval/run_eval.py --repeat 3 --models claude-sonnet-5-5 claude-haiku-5-5
+    python tools/receipt_eval/run_eval.py --repeat 3 --models claude-sonnet-5-6 claude-haiku-5-5
     python tools/receipt_eval/run_eval.py --samples ~/receipts  # 自分のレシート（画像＋正解 JSON）
-    python tools/receipt_eval/run_eval.py --models claude-sonnet-5-5 openai:gpt-6.1-terra gemini:gemini-flash-latest
+    python tools/receipt_eval/run_eval.py --models claude-sonnet-5-6 openai:gpt-6.1-terra gemini:gemini-flash-latest
 
 他社のモデルは「提供元:モデル」と書く（openai / gemini。キーは OPENAI_API_KEY / GEMINI_API_KEY）。
 OpenAI 互換の任意の API は custom:モデル と --base-url で指定する（キーは CUSTOM_API_KEY、なくてもよい）。
@@ -37,9 +37,11 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 from taxreturn.core import receipt_reader as rr  # noqa: E402
 from taxreturn.core.ledger import Ledger  # noqa: E402
 
-MODELS = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
-# 1M トークンあたりの料金（米ドル、入力 / 出力）。2026-10 時点の公表値。ここにないモデルは費用を 0 として表示する
-PRICES = {"claude-opus-5-5": (4.00, 20.00), "claude-sonnet-5-5": (2.00, 10.00), "claude-haiku-5-5": (0.10, 0.50)}
+MODELS = ["claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5"]
+# 1M トークンあたりの料金（米ドル、入力 / 出力）。2027-01 時点の公表値（https://platform.claude.com/docs/en/about-claude/pricing ）。
+# ここにないモデルは費用を 0 として表示する
+PRICES = {"claude-opus-5-6": (4.00, 20.00), "claude-sonnet-5-6": (2.00, 10.00),
+          "claude-opus-5-5": (4.00, 20.00), "claude-sonnet-5-5": (2.00, 10.00), "claude-haiku-5-5": (0.10, 0.50)}
 FIELDS = ["kind", "date", "counterparty", "total", "accounts", "all"]
 EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".pdf"}
 

@@ -134,7 +134,7 @@ def test_claude_reader_request_and_result(ledger, receipt):
     d = reader.read(receipt, ledger.accounts())
     assert d.total == 8427 and len(d.items) == 2
     kw = client.calls[0]
-    assert kw["model"] == "claude-sonnet-5-5"
+    assert kw["model"] == "claude-sonnet-5-6"
     assert kw["output_config"]["format"]["type"] == "json_schema"
     enum = kw["output_config"]["format"]["schema"]["properties"]["items"]["items"]["properties"]["account"]["enum"]
     assert "研究奨励費" in enum and "減価償却費" not in enum
@@ -145,6 +145,7 @@ def test_claude_reader_request_and_result(ledger, receipt):
 
 @pytest.mark.parametrize("client, msg", [
     (FakeClient(stop_reason="refusal"), "読み取れません"),
+    (FakeClient(stop_reason="schema_enforcement_failed"), "決まった形"),
     (FakeClient("not json"), "解釈できません"),
     (FakeClient(error=anthropic.AuthenticationError(
         "bad", response=httpx2.Response(401, request=httpx2.Request("POST", "https://x")), body=None)),
@@ -178,6 +179,8 @@ def test_haiku_has_no_server_fallback(ledger, receipt):
     assert "fallbacks" not in client.calls[0] and "betas" not in client.calls[0]
     rr.ClaudeReceiptReader("k", model="claude-sonnet-5-5", client=client).read(receipt, ledger.accounts())
     assert client.calls[1]["fallbacks"] == "default"
+    rr.ClaudeReceiptReader("k", model="claude-sonnet-5-6", client=client).read(receipt, ledger.accounts())
+    assert client.calls[2]["fallbacks"] == "default"
 
 
 def test_to_draft_folds_discount_lines(ledger):
